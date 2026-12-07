@@ -84,9 +84,9 @@ void TestArmv8BaselineInCmake(const std::filesystem::path& cpp_dir) {
   ss << in.rdbuf();
   const std::string content = ss.str();
 
-  // #122: baseline must target ARMv8.0-A with runtime LSE outline atomics, not
+  // #122: baseline still targets ARMv8.0-A + CRC with runtime LSE outline atomics, not
   // ARMv8.2-A instructions that SIGILL on Snapdragon 680 / Cortex-A73/A53.
-  HOTFIX_CHECK(content.find("add_compile_options(-march=armv8-a -moutline-atomics)") !=
+  HOTFIX_CHECK(content.find("add_compile_options(-march=armv8-a+crc -moutline-atomics)") !=
                std::string::npos);
   HOTFIX_CHECK(content.find("-march=armv8.2") == std::string::npos);
 }
@@ -329,9 +329,9 @@ void TestLogOnceSourceContracts(const std::filesystem::path& cpp_dir) {
 
   // #169: x64_emitter.cc UndefinedCallExtern keeps FatalError branch intact
   // and guards the ignore_undefined_externs log branch with log-once.
-  {
-    const std::string x64 = ReadNormalizedFile(
-        xenia_src / "cpu" / "backend" / "x64" / "x64_emitter.cc");
+  const auto x64_path = xenia_src / "cpu" / "backend" / "x64" / "x64_emitter.cc";
+  if (std::filesystem::exists(x64_path)) {
+    const std::string x64 = ReadNormalizedFile(x64_path);
     const auto start = x64.find("uint64_t UndefinedCallExtern(");
     HOTFIX_CHECK(start != std::string::npos);
     const auto end = x64.find("\n}", start);

@@ -1,11 +1,11 @@
-name: Xendroid+
+name: Zephyr X+ Android
 
 # Android APK build (arm64-v8a).
 # - Pull requests into main (including the claude/* branches of cloud
-#   sessions) and manual runs build the test package xendroid.compose.fork.opt:
+#   sessions) and manual runs build the test package com.pixelcode.zephyr.xplus.research:
 #   debuggable and installed alongside the regular app, the package the A/B
 #   tools in tools/ drive.
-# - Pushes to main build the regular package xendroid.compose.fork and, when
+# - Pushes to main build the regular package com.pixelcode.zephyr.xplus and, when
 #   the signing secrets are set, publish it as a GitHub release.
 # Signing (repository secrets, all optional):
 # - release key: ANDROID_KEYSTORE_BASE64, KEY_ALIAS, KEYSTORE_PASSWORD,
@@ -17,12 +17,14 @@ name: Xendroid+
 # installs, but not over a build signed with another key, and no release is
 # published.
 on:
+  push:
+    branches: [research/xplus-050-integration]
   workflow_dispatch:
     inputs:
       package:
         description: >-
-          test: xendroid.compose.fork.opt (debuggable, side by side);
-          regular: xendroid.compose.fork
+          test: com.pixelcode.zephyr.xplus.research (debuggable, side by side);
+          regular: com.pixelcode.zephyr.xplus
         type: choice
         options: [test, regular]
         default: test
@@ -91,17 +93,18 @@ jobs:
       run: |
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
         sha=$(git rev-parse --short=8 HEAD)
-        if [ "$GITHUB_EVENT_NAME" = push ] || [ "$INPUT_PACKAGE" = regular ] ||
+        if { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; } ||
+           [ "$INPUT_PACKAGE" = regular ] ||
            { [ -n "$INPUT_RELEASE" ] && [ "$INPUT_RELEASE" != none ]; }; then
           variant=regular
-          name="XenDroid_Release_$sha"
-          package=xendroid.compose.fork
+          name="Zephyr-XPlus_Release_$sha"
+          package=com.pixelcode.zephyr.xplus
           package_args=""
         else
           variant=test
-          name="XenDroid_test_${PR_NUMBER:+pr${PR_NUMBER}_}$sha"
-          package=xendroid.compose.fork.opt
-          package_args="-PxendroidReleaseIdSuffix=.fork.opt -PxendroidReleaseDebuggable"
+          name="Zephyr-XPlus_test_${PR_NUMBER:+pr${PR_NUMBER}_}$sha"
+          package=com.pixelcode.zephyr.xplus.research
+          package_args="-PxendroidReleaseIdSuffix=.research -PxendroidReleaseDebuggable"
         fi
         {
           echo "sha=$sha"
@@ -118,7 +121,7 @@ jobs:
       run: |
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-          ninja-build python3 glslang-tools spirv-tools ccache
+          ninja-build python3 glslang-tools spirv-tools ccache g++
 
     # SemVer from the releases: a stable version on a manual run with a bump, a
     # preview of the next minor on a push to main, the commit otherwise.
@@ -158,6 +161,9 @@ jobs:
       with:
         key: ndk${{ env.ANDROID_NDK_VERSION }}-arm64
         max-size: 2G
+
+    - name: Verify ARM64 permute semantics
+      run: python3 tools/test-a64-byte-permute.py
 
     - name: Build release APK
       env:
@@ -204,7 +210,8 @@ jobs:
           alias=$TEST_KEY_ALIAS
           KEYSTORE_PASSWORD=$TEST_KEYSTORE_PASSWORD
           KEY_PASSWORD=$TEST_KEYSTORE_PASSWORD
-        elif [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+        elif [ "$VARIANT" = regular ] && [ -n "$KEYSTORE_BASE64" ] &&
+             [ -n "$KEY_ALIAS" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           signed_with=release
           alias=$KEY_ALIAS
@@ -218,7 +225,7 @@ jobs:
           "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -genkeypair -keystore "$keystore" \
             -storetype PKCS12 -alias ci \
             -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass:env KEYSTORE_PASSWORD -dname "CN=XenDroid CI temporary key"
+            -storepass:env KEYSTORE_PASSWORD -dname "CN=Zephyr X+ CI temporary key"
           signed_with=temporary
           alias=ci
         fi
