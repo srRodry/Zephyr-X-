@@ -1,0 +1,46 @@
+name: Import Zephyr X+ 0.5.0 integration
+on:
+  push:
+    branches: [research/xplus-import-050]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zephyr-xplus-import-050
+  cancel-in-progress: false
+
+jobs:
+  import:
+    if: github.repository == 'srRodry/Zephyr-X-' && github.ref == 'refs/heads/research/xplus-import-050'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify and import the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly base=d315f3d5232910aeeaba2339479fdf917db1a4d2
+          readonly upstream=55120644dc243ca9f84b6f54d0810648134831c4
+          readonly candidate=69e054a3366e7c2a379e379ac91066d65cdc56f2
+          readonly branch=research/xplus-050-integration
+          readonly bundle="$RUNNER_TEMP/zephyr-xplus-050.bundle"
+          [[ $(find integration-capsule -maxdepth 1 -name 'bundle.*' | wc -l) -eq 35 ]]
+          cat integration-capsule/bundle.* | base64 --decode > "$bundle"
+          printf '%s  %s\n' '77b581e564e782c15ad1a2a2e4d5fe7a6669060415ac1fdcbce5e9e7162c719c' "$bundle" | sha256sum --check
+          git cat-file -e "$base^{commit}"
+          git fetch --no-tags https://github.com/phforner0/Xendroid-Plus.git 'refs/tags/v0.5.0:refs/tags/verified-xendroid-v0.5.0'
+          [[ $(git rev-parse 'refs/tags/verified-xendroid-v0.5.0^{commit}') == "$upstream" ]]
+          git bundle verify "$bundle"
+          git fetch --no-tags "$bundle" "refs/heads/$branch:refs/heads/verified-integration"
+          [[ $(git rev-parse verified-integration) == "$candidate" ]]
+          [[ $(git rev-parse "$candidate^{tree}") == 563f18b86ec8a97fa1d4cdbcce42c7833b682eb5 ]]
+          git merge-base --is-ancestor "$base" "$candidate"
+          git merge-base --is-ancestor "$upstream" "$candidate"
+          git diff --check "$base" "$candidate" --             'emulator-core/src/main/cpp/xenia/src/xenia/*.cc'             'app/src/main/java/xendroid/compose/*.kt' || exit 1
+          # No force; can never overwrite divergent work. This is not a release.
+          git push origin "$candidate:refs/heads/$branch"
