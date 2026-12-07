@@ -225,7 +225,7 @@ jobs:
           "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -genkeypair -keystore "$keystore" \
             -storetype PKCS12 -alias ci \
             -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass:env KEYSTORE_PASSWORD -dname "CN=Zephyr X+ CI temporary key"
+            -storepass:env KEYSTORE_PASSWORD -dname "CN=Zephyr X Plus CI temporary key"
           signed_with=temporary
           alias=ci
         fi
