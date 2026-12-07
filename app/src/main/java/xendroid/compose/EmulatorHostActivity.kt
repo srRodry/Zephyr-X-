@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import androidx.core.content.FileProvider
@@ -1409,10 +1410,6 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun readFullscreenStretch(): Boolean =
         runCatching { ConfigStore(applicationContext).readLive { !it.getBool("Display", "present_letterbox", true) } }
             .getOrDefault(false)
-
-    private fun persistFullscreenStretchConfig(enabled: Boolean): Boolean =
-        runCatching { ConfigStore(applicationContext).editLiveConfig { it.putBool("Display", "present_letterbox", !enabled) } }
-            .onFailure { Log.w(TAG, "persisting fullscreen stretch failed", it) }.isSuccess
 
     private fun persistFullscreenStretchConfig(
         enabled: Boolean
