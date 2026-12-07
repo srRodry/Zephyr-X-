@@ -29,22 +29,14 @@ int AdrenoModel() {
   if (access("/dev/kgsl-3d0", F_OK) != 0) {
     return 0;
   }
-  char gpu_model[64] = {};
-  if (FILE* f = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
-    if (!std::fgets(gpu_model, sizeof(gpu_model), f)) {
-      gpu_model[0] = '\0';
-    }
-    std::fclose(f);
-  }
-  const char* digits = std::strpbrk(gpu_model, "0123456789");
-  return digits ? std::atoi(digits) : 0;
+  return DetectAndroidAdrenoModel();
 #else
   return 0;
 #endif
 }
 
 bool IsTurnipAdreno750OrNewer() {
-  return !cvars::vulkan_lib_path.empty() && AdrenoModel() >= 750;
+  return !cvars::vulkan_lib_path.empty() && IsAdreno750OrNewerModel(AdrenoModel());
 }
 
 // The Qualcomm proprietary Vulkan driver (an Adreno with no custom driver
@@ -85,6 +77,54 @@ struct Quirk {
 // Entries apply at per-game-config priority, so a user's own per-game config
 // still overrides them.
 static const Quirk kQuirks[] = {
+    // Army of Two retail: refresh page validity at frame boundaries to avoid
+    // stale uploaded data (corrupt/warped character textures and geometry).
+    // Source: xenia-manager/optimized-settings/settings/454107F8.toml.
+    // Zephyr Edge30 corruption report; device confirmation still pending.
+    {0x454107F8, "clear_memory_page_state", true,
+     "refresh uploaded page state for Army of Two rendering corruption"},
+    // The Devil's Cartel consumes shader export data on the guest CPU.
+    // Use the existing host-mapped readback path if direct import is unavailable.
+    {0x454109AB, "memexport_enable", true,
+     "make shader exports visible to the Army TDC guest CPU"},
+    {0x454109AB, "readback_resolve", "uma",
+     "provide the host-mapped fallback for Army TDC shader exports"},
+    {0x454109AB, "vulkan_memexport_range_coherency", true,
+     "avoid draining unrelated GPU work for Army TDC coherency requests"},
+    {0x454109AB, "vulkan_memexport_early_submit", true,
+     "start Army TDC deferred shader exports before guest coherency waits"},
+    {0x454109AB, "memexport_await_fences", true,
+     "publish Army TDC shader exports before guest-visible fences"},
+    {0x454109AB, "async_shader_skip_draws", false,
+     "preserve Army TDC draws while shader translation is pending"},
+    {0x454109AB, "vulkan_async_skip_draws", false,
+     "preserve Army TDC draws while Vulkan pipelines compile"},
+    // The first 3D scene resolves RGBA16 with unsigned integer packing and
+    // exponent bias +11. Keep the resolve and texture fetch formats paired.
+    {0x454109AB, "accurate_resolve_number_formats", true,
+     "use resolve shaders that pack Army TDC integer destinations"},
+    {0x454109AB, "resolve_copy_dest_number_packing", true,
+     "preserve Army TDC integer resolve destinations"},
+    {0x454109AB, "texture_integer_num_format", true,
+     "sample Army TDC integer textures in guest units"},
+    {0x454109AB, "vulkan_army_tdc_selective_resolve_readback", true,
+     "copy the Army TDC lighting inputs and small resolves to the guest CPU"},
+    {0x454109AB, "vulkan_army_tdc_sync_exposure_readback", true,
+     "publish small float exposure resolves in the current frame"},
+    {0x454109AB, "vulkan_sanitize_host_7e3_exports", true,
+     "keep non-finite HDR exports out of host blending"},
+    {0x454109AB, "vulkan_army_tdc_neutralize_ssao", true,
+     "replace the aliased Army TDC ambient occlusion mask with neutral AO"},
+    {0x454109AB, "spirv_texture_unorm8_precision", true,
+     "match Xenos precision for Army TDC particle mask comparisons"},
+    {0x454109AB, "vulkan_drained_submission_window", int64_t(1),
+     "keep the short Vulkan batch only until the first submission after a drain"},
+    {0x454109AB, "log_gpu_frame_time_breakdown", false,
+     "leave per-draw and per-fence profiling opt-in during gameplay"},
+    {0x454109AB, "log_gpu_frame_time_breakdown_passes", false,
+     "avoid per-pass timing overhead while testing Army TDC"},
+    {0x454109AB, "vulkan_log_slow_submission_ms", int64_t(0),
+     "keep frame summaries without logging every slow Army TDC submission"},
     // Ninja Gaiden 2: the opening FMV renders as three time-skewed vertical
     // slices when the restore half of the saverest inline is active. Every
     // emitted expansion verifies correct, so the current reading is a latent
@@ -96,6 +136,11 @@ static const Quirk kQuirks[] = {
      "ir3 cannot compile fmadz"},
     {0x494707D4, "vulkan_in_pass_resolve", true, "in-pass resolves tuned here"},
     {0x49470804, "vulkan_in_pass_resolve", true, "in-pass resolves tuned here"},
+    // Red Dead Redemption: in-pass color resolves eliminate blocking stalls
+    // (0.5 -> 0.0) and reduce GPU frame time (28.5-29.7 -> 26.5 ms) with clean
+    // rendering on Adreno 825 / Turnip (Wave 5 factorial A/B, 2026-11-25).
+    {0x5454082B, "vulkan_in_pass_resolve", true,
+     "in-pass resolves reduce GPU time and blocking stalls"},
     {0x494707D4, "network_enabled", false, "hangs on a blocking recvfrom"},
     {0x49470804, "network_enabled", false, "hangs on a blocking recvfrom"},
     {0x4E4D083A, "spirv_multiply_zero_test_on_bits", true,
@@ -227,13 +272,12 @@ static const Quirk kQuirks[] = {
     // road markings over a drive (S45, 2026-10-01).
     {0x4D5309C9, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
-    // The scene is drawn in 3 bands of predicated tiling replaying the same
-    // command buffers: every draw executed only in the first band it's
-    // predicated into, into render targets as tall as the screen, each band
-    // resolved from its rows - 2916 -> ~1980 draws per frame, GPU time -1.0 to
-    // -1.1 ms at the 30 fps cap (S49, S51), the same image parked and over
-    // drives (2026-10-02). Unchecked: shaders using the pixel position in the
-    // ~300 draws only the lower bands have.
+    // Re-enabled after e2e69a3c4 fixed later-band intra-band replays
+    // (TilingBandDrawSet::first_band) and 64-bit SET_BIN_SELECT notification
+    // (#65): POCO F7 hardware Gate V4 ABBA measured draws -34.3%,
+    // GPU -2.70 ms / -13.4%, FPS +7.2%, entry_ssim=1.00000, with boot-time
+    // merge_tiling_bands=true keeping the barn and autumn trees 100% intact at
+    // 2.6 MI / 119 mph.
     {0x4D5309C9, "merge_tiling_bands", true,
      "the bands of predicated tiling drawn as one"},
     // The JIT with the host's NaN rules for scalar FPU and VMX arithmetic
@@ -561,6 +605,10 @@ static const Quirk kQuirks[] = {
     // bound without the 4 KiB offset or match start crashes.
     {0x545408B2, "ignore_offset_for_ranged_allocations", true,
      "crash as a match starts"},
+    // WWE 2K15: ranged physical allocations must start at the requested low
+    // bound without the 4 KiB offset or entering a match deadlocks (#174).
+    {0x545408B6, "ignore_offset_for_ranged_allocations", true,
+     "GuestScheduler deadlock / 0 FPS freeze entering a match (#174)"},
     // Battlefield 2: Modern Combat: reloads evicted EDRAM depth and uploads
     // from pages marked no-access.
     {0x454107DB, "depth_float24_convert_in_pixel_shader", true,
@@ -576,6 +624,10 @@ static const Quirk kQuirks[] = {
     // unless all resolves are copied back to guest RAM (#114).
     {0x4541097B, "readback_resolve", "all",
      "indoor pitch surface renders with green/black colors without full readback"},
+    // Halo 3: software round-toward-zero in vertex shaders causes tree foliage
+    // and leaves to flicker between lit and dark shading every frame (#147).
+    {0x4D5307E6, "alu_round_toward_zero", false,
+     "vertex math with the host's rounding fixes foliage shading flicker (#147)"},
     // Naruto: Rise of a Ninja: its worker thread 0x18 starts (8265BB68) by
     // calling the routine at +0xEC of its object. When it ran on its
     // creator's CPU right after its creation, the object held the thread's id
@@ -585,6 +637,11 @@ static const Quirk kQuirks[] = {
     // session (POCO F7, 2026-10-29).
     {0x555307E5, "guest_scheduler", false,
      "a new thread calls its routine before its creator stores it"},
+    // Naruto: Rise of a Ninja: parking the poll loop at guest 822CBF18 causes
+    // repeated 90-second XObject::Wait stalls and unserviced XMA audio kicks
+    // (#78, confirmed freeze-free with park_memory_poll_loops = false).
+    {0x555307E5, "park_memory_poll_loops", false,
+     "parking memory poll loop at 822CBF18 causes repeated stalls (#78)"},
     // Fight Night Champion: Marketplace DLC packages stay locked even with
     // license_mask = -1 unless the signed-in profile reports SignedInToLive
     // with an online XUID and Live user flags/privileges (#132).
@@ -660,6 +717,26 @@ static const Quirk kQuirks[] = {
      "4x depth-only draws into the 1x surface of their samples"},
     {0x5553085D, "vulkan_samples_as_pixels_simple_ps", true,
      "4x draws with simple pixel shaders into the 1x surface"},
+    // Resonance of Fate: disabling software round-toward-zero and non-finite
+    // safe fmul eliminates white triangle artifacts across scenes (#149).
+    {0x53450839, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450839, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
+    // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
+    // under default readback_resolve="uma" (POCO F7 hardware isolation,
+    // 2026-12-05). Proprietary Qualcomm/Mali drivers ignore TU_DEBUG.
+    {0x434D083D, "turnip_debug", "sysmem,flushall",
+     "Turnip sysmem intra-submission cache-flush hazard blows out HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30 FPS under default uma"},
+    // Marvel: Ultimate Alliance 2: VSM shadow maps (k_16_16, exponent bias +10)
+    // resolve as signed integers and sample depth moments as integers,
+    // eliminating the black plaza shadow carpet (unsigned_fraction_warn 4->0,
+    // scaling_suppressed 8->0; POCO F7, 2026-12-05).
+    {0x4156082F, "resolve_fixed16_bias_copies_integers", true,
+     "VSM shadow maps (k_16_16, bias +10) resolve as signed integers"},
+    {0x4156082F, "texture_integer_num_format", true,
+     "VSM shadow maps sample depth moments as integers"},
 };
 
 // Same path/priority as a per-game config file.

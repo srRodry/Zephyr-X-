@@ -10,6 +10,8 @@
 #ifndef XENIA_KERNEL_XTIMER_H_
 #define XENIA_KERNEL_XTIMER_H_
 
+#include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include "xenia/base/threading.h"
@@ -41,6 +43,11 @@ class XTimer : public XObject {
   // Disarms every timer so none fires into a kernel being torn down.
   static void CancelAll();
 
+  bool Save(ByteStream* stream) override;
+  static object_ref<XTimer> Restore(KernelState* kernel_state,
+                                    ByteStream* stream);
+  bool PostRestore() override;
+
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override {
     if (signal_) {
@@ -50,12 +57,16 @@ class XTimer : public XObject {
   }
 
  private:
+  XTimer();
   // Callers must cancel the host timer first. Returns the APC thread's
   // reference for the caller to drop outside timer_lock_: the last release of
   // an exited thread takes the global lock, which CancelAll (and ~XTimer's
   // callers) hold before timer_lock_, an ABBA deadlock when a title closes or
   // relaunches. From TheCafeGuy/XDroid360 6e75cb2e2.
   object_ref<XThread> RemoveApc();
+  bool ArmLocked(xe::chrono::WinSystemClock::time_point due_tp,
+                 uint32_t period_ms, uint32_t routine, uint32_t routine_arg,
+                 uint32_t dpc, object_ref<XThread> apc_thread);
 
   std::unique_ptr<xe::threading::Timer> timer_;
   // Guest scheduler only. Set by the expiry callback, so a waiter it wakes
@@ -63,6 +74,19 @@ class XTimer : public XObject {
   std::unique_ptr<xe::threading::Event> signal_;
   bool manual_reset_ = false;
   std::mutex timer_lock_;
+
+  // Armed state tracked for XSAV save/restore.
+  std::atomic<uint64_t> armed_gen_{0};
+  std::chrono::steady_clock::time_point due_steady_{};
+  uint32_t period_ms_ = 0;
+  uint32_t routine_ = 0;
+  uint32_t routine_arg_ = 0;
+  uint32_t dpc_ = 0;
+
+  bool pending_restore_signaled_ = false;
+  bool pending_restore_armed_ = false;
+  int64_t pending_restore_remaining_ns_ = 0;
+  uint32_t pending_restore_apc_thread_handle_ = 0;
 
   // Reused across expiries like the KAPC a KTIMER embeds.
   uint32_t apc_ptr_ = 0;

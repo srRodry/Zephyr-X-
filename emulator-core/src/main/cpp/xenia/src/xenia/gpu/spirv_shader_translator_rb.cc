@@ -15,8 +15,11 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/draw_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_compatibility.h"
+
+DECLARE_bool(vulkan_sanitize_host_7e3_exports);
 
 namespace xe {
 namespace gpu {
@@ -1269,6 +1272,70 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         if_rt_write_mask_not_empty.makeEndIf();
         if_fsi_color_written.makeEndIf();
       } else {
+        // 7e3 render targets on the host are 16-bit float, which keeps infinity
+        // and NaN that the Xenos 7e3 export clamps away (Kiwi360 BSD).
+        if (cvars::vulkan_sanitize_host_7e3_exports) {
+          const spv::Id sanitize = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(
+                  spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                  builder_->makeUintConstant(kSysFlag_ClampColor0To7e3
+                                             << color_target_index)),
+              const_uint_0_);
+          SpirvBuilder::IfBuilder if_sanitize(
+              sanitize, spv::SelectionControlDontFlattenMask, *builder_);
+
+          // Classify by IEEE bits so fast-math assumptions about NaNs and
+          // infinities cannot fold the test away. Leave finite values intact:
+          // clamping them here would change host blend factors and sources.
+          id_vector_temp_.assign(4, builder_->makeUintConstant(0x7F800000u));
+          const spv::Id exponent_mask =
+              builder_->makeCompositeConstant(type_uint4_, id_vector_temp_);
+          const spv::Id bits =
+              builder_->createUnaryOp(spv::OpBitcast, type_uint4_, color);
+          const spv::Id exponent = builder_->createBinOp(
+              spv::OpBitwiseAnd, type_uint4_, bits, exponent_mask);
+          const spv::Id non_finite = builder_->createBinOp(
+              spv::OpIEqual, type_bool4_, exponent, exponent_mask);
+          id_vector_temp_.assign(3, builder_->makeFloatConstant(31.875f));
+          id_vector_temp_.push_back(const_float_1_);
+          const spv::Id maximum =
+              builder_->makeCompositeConstant(type_float4_, id_vector_temp_);
+          // +Inf has the same bits as the exponent mask. Every other
+          // non-finite value (NaN or -Inf) becomes zero.
+          const spv::Id positive_infinity = builder_->createBinOp(
+              spv::OpIEqual, type_bool4_, bits, exponent_mask);
+          const spv::Id finite_replacement = builder_->createTriOp(
+              spv::OpSelect, type_float4_, positive_infinity, maximum,
+              const_float4_0_);
+          const spv::Id sanitized = builder_->createTriOp(
+              spv::OpSelect, type_float4_, non_finite, finite_replacement,
+              color);
+          if_sanitize.makeEndIf();
+          color = if_sanitize.createMergePhi(sanitized, color);
+        } else if (cvars::vulkan_clamp_7e3_render_targets) {
+          spv::Id is_7e3 = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(
+                  spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                  builder_->makeUintConstant(kSysFlag_ClampColor0To7e3
+                                             << color_target_index)),
+              const_uint_0_);
+          SpirvBuilder::IfBuilder if_7e3(
+              is_7e3, spv::SelectionControlDontFlattenMask, *builder_);
+          id_vector_temp_.clear();
+          spv::Id max_7e3 = builder_->makeFloatConstant(31.875f);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(const_float_1_);
+          spv::Id color_7e3 = builder_->createTriBuiltinCall(
+              type_float4_, ext_inst_glsl_std_450_, GLSLstd450NClamp, color,
+              const_float4_0_,
+              builder_->makeCompositeConstant(type_float4_, id_vector_temp_));
+          if_7e3.makeEndIf();
+          color = if_7e3.createMergePhi(color_7e3, color);
+        }
         // Convert to gamma space - this is incorrect, since it must be done
         // after blending on the Xbox 360, but this is just one of many blending
         // issues in the host render target path.
@@ -1538,6 +1605,12 @@ void SpirvShaderTranslator::CompleteFragmentShader_DSV_DepthTo24Bit() {
   bool apply_polygon_offset =
       DSV_IsApplyingPolygonOffset() && !shader_writes_depth;
   assert_true(shader_writes_depth || is_float24 || apply_polygon_offset);
+
+  if (input_sample_id_ != spv::NoResult) {
+    // Statically reference BuiltIn::SampleId in main() so Vulkan §15.2 sample
+    // shading activation is guaranteed even under VK_EXT_shader_object.
+    builder_->createLoad(input_sample_id_, spv::NoPrecision);
+  }
 
   // Source depth from guest oDepth, or from raster depth for float24 conversion
   // and the host RT decal path.
@@ -2054,21 +2127,11 @@ void SpirvShaderTranslator::FSI_DepthStencilTest(
     depth_dxy[0] = const_float_0_;
     depth_dxy[1] = const_float_0_;
   } else {
-    // Load the depth in the center of the pixel and calculate the derivatives
-    // of the depth outside non-uniform control flow.
-    assert_true(input_fragment_coordinates_ != spv::NoResult);
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(builder_->makeIntConstant(2));
-    center_depth32_unbiased =
-        builder_->createLoad(builder_->createAccessChain(
-                                 spv::StorageClassInput,
-                                 input_fragment_coordinates_, id_vector_temp_),
-                             spv::NoPrecision);
-    builder_->addCapability(spv::CapabilityDerivativeControl);
-    depth_dxy[0] = builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_,
-                                           center_depth32_unbiased);
-    depth_dxy[1] = builder_->createUnaryOp(spv::OpDPdyCoarse, type_float_,
-                                           center_depth32_unbiased);
+    // Reuse the raster depth and derivatives captured at the start of main()
+    // outside non-uniform control flow (has207/xenia-edge @ 8f189544e8).
+    assert_true(main_fbo_depth_unbiased_ != spv::NoResult);
+    center_depth32_unbiased = main_fbo_depth_unbiased_;
+    depth_dxy = main_fbo_depth_derivatives_;
   }
 
   // Skip everything if potentially discarded all the samples previously in the

@@ -10,12 +10,24 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Global compile options applied to every target in this build.
-# Baseline ARMv8.0-A + CRC32, so ARMv8.0 phones run it too (Snapdragon 665 /
-# Cortex-A73+A53: the ARMv8.2 baseline died with SIGILL in a static constructor).
-# Atomics are outlined: each one picks LSE at run time where the CPU has it
-# (Cortex-A75+, Oryon, Dimensity), LL/SC elsewhere. The JIT detects its own
-# features at run time and is not affected by this.
-add_compile_options(-march=armv8-a+crc -moutline-atomics)
+# Default ARMv8.0-A ("armv8-a" + -moutline-atomics) so Cortex-A73/A53 devices
+# (e.g. Snapdragon 680, #122) do not fault with SIGILL on static/library load.
+# Opt-in "armv8.2-a" emits inline LSE atomics (-mno-outline-atomics) for
+# dedicated ARMv8.2+ ABBA/dual-APK builds.
+set(XENDROID_ARM64_MARCH "armv8-a" CACHE STRING
+    "ARM64 ISA target for host C++ code: armv8-a (default, ARMv8.0-safe) or armv8.2-a (opt-in inline LSE)")
+set_property(CACHE XENDROID_ARM64_MARCH PROPERTY STRINGS armv8-a armv8.2-a)
+if(XENDROID_ARM64_MARCH STREQUAL "" OR XENDROID_ARM64_MARCH STREQUAL "armv8-a")
+  add_compile_options(-march=armv8-a+crc -moutline-atomics)
+  message(STATUS "XenDroid ARM64 ISA target: armv8-a+crc (-moutline-atomics, ARMv8.0 + CRC default)")
+elseif(XENDROID_ARM64_MARCH STREQUAL "armv8.2-a")
+  add_compile_options("-march=${XENDROID_ARM64_MARCH}" -mno-outline-atomics)
+  add_compile_definitions(XENDROID_REQUIRES_ARMV82_LSE=1)
+  message(STATUS "XenDroid ARM64 ISA target: ${XENDROID_ARM64_MARCH} (-mno-outline-atomics, XENDROID_REQUIRES_ARMV82_LSE=1)")
+else()
+  message(FATAL_ERROR
+      "Invalid XENDROID_ARM64_MARCH='${XENDROID_ARM64_MARCH}' (expected 'armv8-a' or 'armv8.2-a')")
+endif()
 add_compile_options(-stdlib=libc++)
 add_compile_options(-fno-omit-frame-pointer)
 add_compile_options(-funwind-tables)
@@ -43,7 +55,55 @@ if(XENIA_ENABLE_GPU_TRACE)
 endif()
 
 add_library(hardware_ProcessorInfo SHARED hardware_ProcessorInfo.cpp)
+# Always pin hardware_ProcessorInfo to ARMv8.0-A regardless of
+# XENDROID_ARM64_MARCH so startup CPU/GPU probes never SIGILL on ARMv8.0 CPUs.
+target_compile_options(hardware_ProcessorInfo PRIVATE -march=armv8-a -moutline-atomics -UXENDROID_REQUIRES_ARMV82_LSE)
 target_link_libraries(hardware_ProcessorInfo PRIVATE vulkan)
+
+# Optional Release Profile-Guided Optimization (PGO). Default OFF so standard
+# :app:assembleRelease and Debug builds stay 100% unchanged.
+set(XENDROID_PGO_MODE "OFF" CACHE STRING "Optional Release PGO mode: OFF, GENERATE, USE")
+set_property(CACHE XENDROID_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(XENDROID_PGO_PROFILE "" CACHE FILEPATH "Path to merged .profdata file when XENDROID_PGO_MODE=USE")
+set(XENDROID_PGO_PROFILE_DIR "/data/local/tmp/xendroid-pgo" CACHE STRING
+    "Default runtime .profraw output dir when XENDROID_PGO_MODE=GENERATE (overridden by LLVM_PROFILE_FILE)")
+
+string(TOUPPER "${XENDROID_PGO_MODE}" _xe_pgo_mode)
+if(_xe_pgo_mode STREQUAL "OFF" OR _xe_pgo_mode STREQUAL "")
+  # Default path: zero changes to :app:assembleRelease or configureCMakeDebug.
+elseif(_xe_pgo_mode STREQUAL "GENERATE")
+  add_compile_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-fprofile-generate=${XENDROID_PGO_PROFILE_DIR}>
+  )
+  add_link_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-fprofile-generate=${XENDROID_PGO_PROFILE_DIR}>
+  )
+  message(STATUS "XenDroid Release PGO: GENERATE -> ${XENDROID_PGO_PROFILE_DIR}")
+elseif(_xe_pgo_mode STREQUAL "USE")
+  if(NOT XENDROID_PGO_PROFILE)
+    message(FATAL_ERROR "XENDROID_PGO_MODE=USE requires -DXENDROID_PGO_PROFILE=<path/to/default.profdata>")
+  endif()
+  if(NOT EXISTS "${XENDROID_PGO_PROFILE}" OR IS_DIRECTORY "${XENDROID_PGO_PROFILE}")
+    message(FATAL_ERROR "XENDROID_PGO_PROFILE does not exist or is a directory: '${XENDROID_PGO_PROFILE}'")
+  endif()
+  add_compile_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-fprofile-use=${XENDROID_PGO_PROFILE}>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-backend-plugin>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-profile-instr-unprofiled>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-profile-instr-out-of-date>
+  )
+  # ThinLTO (-flto=thin) defers optimization/inlining to lld at link time,
+  # so lld also needs -fprofile-use and the -Wno-* flags under -Werror.
+  add_link_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-fprofile-use=${XENDROID_PGO_PROFILE}>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-backend-plugin>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-profile-instr-unprofiled>
+    $<$<CONFIG:Release,RelWithDebInfo>:-Wno-profile-instr-out-of-date>
+  )
+  message(STATUS "XenDroid Release PGO: USE -> ${XENDROID_PGO_PROFILE}")
+else()
+  message(FATAL_ERROR "Invalid XENDROID_PGO_MODE='${XENDROID_PGO_MODE}' (expected OFF, GENERATE, or USE)")
+endif()
 
 add_library(emu SHARED)
 set_target_properties(emu PROPERTIES OUTPUT_NAME "e")
@@ -68,6 +128,7 @@ target_sources(emu
         xe_android_util.cpp
         xe_opensles_audio_driver.cpp
         xe_opensles_audio_system.cpp
+        xe_pad_script.cpp
         xe_crash_record.cpp
         xe_system_xendroid.cpp
         xenia/src/xenia/app/emulator_window.cc
@@ -204,6 +265,7 @@ target_link_libraries(emu
         libavutil
         libavformat
         mspack
+        lz4
         snappy
         xxhash
         android

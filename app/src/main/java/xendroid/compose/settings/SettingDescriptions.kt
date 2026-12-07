@@ -4,7 +4,8 @@ package xendroid.compose.settings
  *  [Setting.desc] by the schema helpers. */
 object SettingDescriptions {
     val byName: Map<String, String> = mapOf(
-        "zerofg_mode" to "Mobile-native frame generation engine, optimized end to end for performance and image quality at 2X rate. Zero: highest quality. ReallyZero: high quality, lowest cost. Frame-rate limit recommended: set the game's limit to its own rate (30 or 60) for the most even pacing. Vulkan 1.3 required. Hot-swappable from the Frame generation menu",
+        "zerofg_mode" to "Mobile-native frame generation, optimized end to end for performance and image quality: dense motion with the camera, a HUD hold and wipe handling. Frame-rate limit recommended: set the game's limit to its own rate (30 or 60) for the most even pacing. Vulkan 1.3 required. Hot-swappable from the Frame generation menu",
+        "zerofg_multiplier" to "Frames shown per game frame: x2 (one generated), x3 or x4, capped by what the display refresh holds (x4 from 30 fps is x2 on a 60 Hz screen). Even motion needs N x the game's rate to match the display (30 fps on 120 Hz: x4; 40 fps: x3).",
         // Redesign: the core's own cvars the app now shows; texts follow the core's descriptions.
         "internal_display_resolution_x" to "Width reported to the game when the display mode is Custom. The core accepts 1 to 1920",
         "internal_display_resolution_y" to "Height reported to the game when the display mode is Custom. The core accepts 1 to 1080",
@@ -156,7 +157,7 @@ object SettingDescriptions {
         "trace_gpu_stream" to "Trace all GPU command packets for debugging; very slow",
         "turnip_debug" to "Comma-separated TU_DEBUG flags for the Turnip driver; e.g. sysmem disables tiled rendering (Turnip only)",
         "use_50Hz_mode" to "Runs PAL games in 50Hz (PAL-50) mode instead of 60Hz",
-        "use_dedicated_xma_thread" to "Decodes XMA audio on its own thread; disabling may sound better but costs performance",
+        "use_dedicated_xma_thread" to "Decodes XMA audio on a dedicated thread; off (default) decodes inline on the kicking thread, eliminating cross-thread futex/wakeup overhead on most titles",
         "user_country" to "Console country/region ID reported to games",
         "user_language" to "Console language ID reported to games (1=English, 2=Japanese, 3=German, ...)",
         "validate_hir" to "Runs extra validation on the JIT's intermediate code during compilation; slow, for debugging",
@@ -204,5 +205,14 @@ object SettingDescriptions {
         "enable_early_precompilation" to "Precompiles guest functions listed in the XEX .pdata table across worker threads during module load to reduce early-game JIT stutter",
         "shm_coalesce_writewatch_pages" to "Coalesces guest writewatch page-fault unprotects into aligned 64 KB blocks, cutting mprotect syscalls and TLB shootdowns by up to 67%",
         "file_read_no_apc_inline" to "Queues asynchronous NtReadFile I/O completion APCs instead of firing them inline before returning, fixing hangs in Peter Jackson's King Kong",
+        "gpu_texture_lod_bias" to "Shifts mipmap detail level on 3D textures to save GPU bandwidth on mobile devices (0 keeps game default; +1 uses half-res mips). Applies from next launch",
+        "vulkan_android_present_divisor" to "Reduces high-DPI panel swapchain size by an integer factor while keeping at least the game's render resolution (saves GPU time on QHD+/tablet displays). Auto picks automatically; Native panel disables",
+        "vulkan_defer_resolve_clears" to "Folds eligible EDRAM resolve clears into the next draw render pass via LOAD_OP_CLEAR or in-pass clears, cutting tile-memory round-trips on mobile GPUs",
+        "vulkan_auto_vrs_thermal" to "Dynamically scales 3D multisampled scene shading rate (1x1 -> 2x1 -> 2x2) when Android thermal pressure rises (never affects 1x post-processing or HUD). Applies from next launch",
+        "adpf_cpu_performance_hint" to "Registers live guest CPU worker threads with an Android ADPF performance hint session to stabilize clocks under heavy CPU load",
+        "jit_warmup_jprof" to "Saves discovered PowerPC function addresses per game (.jprof) and pre-translates them in the background on next launch to cut gameplay JIT stutter",
+        "content_loose_dirs" to "Semicolon-separated folders (searched up to 2 subfolder levels deep) for title updates and DLC packages kept as files beside your games. Mounted read-only in place; installed content in the content root always takes precedence",
+        "content_root_secondary" to "Optional secondary content root (for example on an SD card) for content type folders moved off the primary content root. Used only when the primary content root does not already have that title and content type folder",
+        "auto_disc_swap" to "Automatically tries sibling disc images (.iso, .xiso, .zar) in the current game's folder when a multi-disc game asks to swap discs, falling back to the manual disc picker if none match",
     )
 }

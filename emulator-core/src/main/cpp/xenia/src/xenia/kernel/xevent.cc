@@ -12,12 +12,16 @@
 #include <atomic>
 
 #include "xenia/base/byte_stream.h"
-#include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
+
+DEFINE_bool(zephyr_event_signal_trace, false,
+            "Trace at most 6000 event signals for title boot diagnostics.",
+            "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -78,7 +82,8 @@ void XEvent::InitializeNative(void* native_ptr,
 }
 
 void XEvent::RecordCreator() {
-  auto* thread = XThread::GetCurrentThread();
+  auto* thread =
+      XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
   if (thread && thread->thread_state()) {
     creator_thread_ = thread->handle();
     creator_lr_ = uint32_t(thread->thread_state()->context()->lr);
@@ -88,37 +93,32 @@ void XEvent::RecordCreator() {
   }
 }
 
-void XEvent::RecordSetter() {
-  auto* thread = XThread::GetCurrentThread();
-  if (thread && thread->thread_state()) {
-    last_set_thread_ = thread->handle();
-    last_set_lr_ = uint32_t(thread->thread_state()->context()->lr);
-  } else {
-    last_set_thread_ = 0xFFFFFFFF;  // host-side setter
-    last_set_lr_ = 0;
+void XEvent::TraceSetter() {
+  static std::atomic<uint32_t> trace_budget{6000};
+  uint32_t remaining = trace_budget.load(std::memory_order_relaxed);
+  while (remaining != 0 &&
+         !trace_budget.compare_exchange_weak(remaining, remaining - 1,
+                                             std::memory_order_relaxed)) {
   }
-  last_set_uptime_ms_ = Clock::QueryGuestUptimeMillis();
-
-  // Boot-window signal trace: which events get set, by whom, and where each
-  // was created. Lets a never-signaled event be matched against signaled
-  // "cousins" from the same creation site to name the missing signaler code
-  // path. Budgeted so steady-state titles aren't flooded.
-  static std::atomic<int> trace_budget{6000};
-  if (trace_budget.fetch_sub(1) > 0) {
-    XELOGI("XEvent signal: handle={:08X} by={:08X} lr={:08X} (creator={:08X} "
-           "lr={:08X})",
-           handle(), last_set_thread_, last_set_lr_, creator_thread_,
-           creator_lr_);
+  if (remaining == 0) {
+    return;
   }
+  auto* thread =
+      XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  const uint32_t setter = thread ? thread->handle() : 0xFFFFFFFF;
+  const uint32_t lr = thread && thread->thread_state()
+                          ? uint32_t(thread->thread_state()->context()->lr)
+                          : 0;
+  XELOGI("XEvent signal: handle={:08X} by={:08X} lr={:08X} (creator={:08X} "
+         "lr={:08X})",
+         handles().empty() ? 0 : handle(), setter, lr, creator_thread_,
+         creator_lr_);
 }
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   set_priority_increment(priority_increment);
-  RecordSetter();
-  if (manual_reset_) {
-    // Releases every waiter parked right now, even if the event is reset
-    // before they run. Must precede the wake below.
-    pulse_epoch_.fetch_add(1);
+  if (cvars::zephyr_event_signal_trace) {
+    TraceSetter();
   }
   // KeSetEvent returns the signal state from before.
   int32_t old_signal_state;
@@ -129,6 +129,12 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
     kevent->header.signal_state = 1;
     host_signaled_ = true;
     event_->Set();
+    if (manual_reset_) {
+      // Releases every waiter parked right now, even if the event is reset
+      // before they run. Must follow signal_state under global_lock and precede
+      // the wake below.
+      pulse_epoch_.fetch_add(1);
+    }
   }
   WakeCooperativeWaiters();
   return old_signal_state;
@@ -136,28 +142,31 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
   set_priority_increment(priority_increment);
-  RecordSetter();
   auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
   // KePulseEvent returns the pre-pulse signal state.
-  int32_t old_signal_state = kevent->header.signal_state;
+  int32_t old_signal_state;
   // A parked cooperative waiter re-polls only after a host pulse has already
   // reset the event, so every pulse would be lost. Deliver as a set the first
   // waiter consumes, which for an auto-reset event with a waiter is exactly
   // pulse semantics.
   if (!manual_reset_ && waiters_.HasWaiters()) {
-    Set(priority_increment, wait);
-    return old_signal_state;
+    return Set(priority_increment, wait);
   }
-  if (manual_reset_) {
-    // Releases every waiter parked right now. Must precede the wake below.
-    pulse_epoch_.fetch_add(1);
+  if (cvars::zephyr_event_signal_trace) {
+    TraceSetter();
   }
   {
     auto global_lock = global_critical_region_.Acquire();
+    old_signal_state = kevent->header.signal_state;
     event_->Pulse();
     // Pulse leaves the event reset after releasing waiters.
     kevent->header.signal_state = 0;
     host_signaled_ = false;
+    if (manual_reset_) {
+      // Releases every waiter parked right now. Must follow signal_state under
+      // global_lock and precede the wake below.
+      pulse_epoch_.fetch_add(1);
+    }
   }
   WakeCooperativeWaiters();
   return old_signal_state;
@@ -188,29 +197,44 @@ void XEvent::SyncFromGuest() {
   if (!guest_object()) {
     return;
   }
-  bool guest_signaled = false;
+  bool wake_waiters = false;
   {
     auto global_lock = global_critical_region_.Acquire();
     auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
-    guest_signaled = kevent->header.signal_state ? true : false;
+    if (!kevent) {
+      return;
+    }
+    const bool guest_signaled = kevent->header.signal_state ? true : false;
     if (guest_signaled == host_signaled_) {
       return;
     }
     host_signaled_ = guest_signaled;
     if (guest_signaled) {
       event_->Set();
+      if (manual_reset_) {
+        // Releases every parked cooperative waiter even if the event is reset
+        // before it runs; mirrors Set()/Pulse() ordering under global_lock.
+        pulse_epoch_.fetch_add(1);
+      }
+      wake_waiters = true;
     } else {
       event_->Reset();
     }
   }
-  if (guest_signaled) {
+  if (wake_waiters) {
     WakeCooperativeWaiters();
   }
 }
 
 void XEvent::CooperativeWaitBegin(XThread* thread) { waiters_.Add(thread); }
 
-void XEvent::CooperativeWaitEnd(XThread* thread) { waiters_.Remove(thread); }
+void XEvent::CooperativeWaitEnd(XThread* thread) {
+  // If the front waiter timed out or terminated without consuming a set,
+  // let a still-parked successor re-poll instead of leaving the token idle.
+  if (waiters_.Remove(thread) && !manual_reset_ && event_->Query().state) {
+    WakeCooperativeWaiters();
+  }
+}
 
 // An auto-reset set with a parked waiter belongs to the front of the queue.
 // NT wakes the first waiter directly, so a later poller must not steal it.
@@ -227,22 +251,26 @@ void XEvent::Clear() { Reset(); }
 
 bool XEvent::Save(ByteStream* stream) {
   XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
-  SaveObject(stream);
-
-  bool signaled = true;
-  auto result =
-      xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-  if (result == xe::threading::WaitResult::kSuccess) {
-    signaled = true;
-  } else if (result == xe::threading::WaitResult::kTimeout) {
-    signaled = false;
-  } else {
-    assert_always();
+  if (!SaveObject(stream)) {
+    return false;
   }
 
-  if (signaled) {
-    // Reset the event in-case it's an auto-reset.
-    event_->Set();
+  bool signaled = false;
+  if (event_) {
+    auto result =
+        xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
+    if (result == xe::threading::WaitResult::kSuccess) {
+      signaled = true;
+    } else if (result == xe::threading::WaitResult::kTimeout) {
+      signaled = false;
+    } else {
+      assert_always();
+    }
+
+    if (signaled) {
+      // Restore the event in-case it's an auto-reset.
+      event_->Set();
+    }
   }
 
   stream->Write<bool>(signaled);

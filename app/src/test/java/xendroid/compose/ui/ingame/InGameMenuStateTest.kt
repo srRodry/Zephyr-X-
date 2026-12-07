@@ -40,14 +40,27 @@ class InGameMenuStateTest {
         assertTrue(advancedActions.all { it in placed })
         inGamePageActions.forEach { (page, actions) -> actions.forEach { assertNotNull("$it on $page", groupOf(page, it)) } }
         assertTrue(inGamePageActions.getValue(InGamePage.GRAPHICS).containsAll(listOf(InGameAction.DISPLAY_MODE, InGameAction.ANTIALIASING,
-            InGameAction.SHARPNESS, InGameAction.WINFG, InGameAction.DRIVER_INFO)))
+            InGameAction.SHARPNESS, InGameAction.WINFG, InGameAction.SECONDARY_DASHBOARD, InGameAction.DRIVER_INFO)))
+        assertEquals(RowKind.TOGGLE, InGameAction.SECONDARY_DASHBOARD.kind)
         assertTrue(inGamePageActions.getValue(InGamePage.SYSTEM).containsAll(listOf(InGameAction.FPS_LIMIT, InGameAction.SUSTAINED_PERFORMANCE)))
         assertTrue(inGamePageActions.getValue(InGamePage.HUD).containsAll(listOf(InGameAction.PERFORMANCE_HUD, InGameAction.HUD_LAYOUT,
             InGameAction.HUD_METRICS, InGameAction.HUD_OPACITY, InGameAction.HUD_COLORS)))
         assertTrue(inGamePageActions.getValue(InGamePage.CONTROLS).containsAll(listOf(InGameAction.CONTROL_STYLE,
             InGameAction.EDIT_TOUCH_LAYOUT, InGameAction.KEY_MAPPING, InGameAction.PHONE_CONTROLLERS, InGameAction.GYRO_CAMERA)))
-        assertTrue(inGamePageActions.getValue(InGamePage.SESSION).containsAll(listOf(InGameAction.SCREENSHOT, InGameAction.RESUME,
-            InGameAction.QUIT, InGameAction.AUTO_SAVE, InGameAction.UNDO_SESSION, InGameAction.MAKE_GLOBAL, InGameAction.SHARE_LOGS)))
+        assertTrue(inGamePageActions.getValue(InGamePage.SESSION).containsAll(listOf(InGameAction.SAVE_STATES,
+            InGameAction.AUTO_SAVE, InGameAction.UNDO_SESSION,
+            InGameAction.MAKE_GLOBAL, InGameAction.SHARE_LOGS, InGameAction.QUIT)))
+    }
+
+    @Test fun saveStatesLivesAtTopOfSessionInBothModesWithoutChangingPages() {
+        assertEquals(5, InGamePage.entries.size)
+        assertEquals(RowKind.BUTTON, InGameAction.SAVE_STATES.kind)
+        assertFalse(InGameAction.SAVE_STATES in developerActions)
+        assertFalse(InGameAction.SAVE_STATES in advancedActions)
+        for (developer in listOf(true, false)) {
+            val sessionActions = InGameMenuState(developer = developer).show(pause = true).actions(InGamePage.SESSION)
+            assertEquals(InGameAction.SAVE_STATES, sessionActions.first())
+        }
     }
 
     @Test fun moreOptionsOpenInPlaceAndPerCategory() {

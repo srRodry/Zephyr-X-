@@ -1,3 +1,9 @@
+# Zephyr X+
+
+Zephyr X+ (Pixel Code) usa o Xenolith como base. A integração do Xendroid+ 0.5.0 e das otimizações de Army of Two TDC está nas [notas da integração](docs/integration/zephyr-xplus-050.md). O material original do Xenolith abaixo fica como crédito e referência; os números e downloads dele não descrevem builds deste fork.
+
+---
+
 <p align="center">
   <img src="docs/assets/xenolith-banner.png" alt="Xenolith — Emulação de Xbox 360 no Android" width="100%">
 </p>

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="menu_t_zerofg">ZeroFG</string>
-    <string name="menu_zerofg_reallyzero">ReallyZero</string>
-    <string name="menu_zerofg_zero">Zero</string>
+    <string name="menu_zerofg_reallyzero">Ligado</string>
+    <string name="menu_zerofg_zero">Ligado</string>
     <string name="menu_zerofg_active">Saída ZeroFG ativa · solicitado %1$s</string>
     <string name="menu_zerofg_requested">ZeroFG %1$s · solicitado</string>
     <string name="hud_zerofg_requested">solicitado %1$s</string>
@@ -560,6 +560,7 @@
     <string name="ct_rumble_default">padrão (menu do jogo)</string>
     <string name="ct_vibrate">Vibrar 0,3 s</string>
     <string name="ct_no_motor">O Android não informa motor de vibração</string>
+    <string name="ct_system_motor_fallback">Este controle não tem motor; usando o motor de vibração do aparelho para o Jogador 1.</string>
     <string name="rumble_off">Desligada</string>
     <string name="rumble_low">Baixa</string>
     <string name="rumble_medium">Média</string>

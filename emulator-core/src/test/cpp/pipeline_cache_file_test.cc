@@ -50,7 +50,10 @@ static std::vector<uint8_t> ReadAll(const fs::path& path) {
 
 static void WriteAll(const fs::path& path, const std::vector<uint8_t>& bytes) {
   FILE* f = std::fopen(path.string().c_str(), "wb");
-  CHECK(f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
+  CHECK(f);
+  if (!bytes.empty()) {
+    CHECK(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
+  }
   std::fclose(f);
 }
 
@@ -107,6 +110,26 @@ int main(int argc, char** argv) {
     CHECK(pcf::Load(main, b).status == pcf::LoadStatus::kOtherIdentity);
     WriteAll(main, std::vector<uint8_t>(64, 0x11));  // no Vulkan header at all
     CHECK(pcf::Load(main, a).status == pcf::LoadStatus::kCorrupt);
+  }
+
+  // Boundary payloads, truncated headers and a nonuniform large payload.
+  {
+    for (size_t size = 0; size < pcf::kEnvelopeSize; ++size) {
+      WriteAll(main, std::vector<uint8_t>(size, 0));
+      CHECK(pcf::Load(main, a).status == pcf::LoadStatus::kCorrupt);
+    }
+    for (size_t extra : {size_t(0), size_t(1), size_t(1024 * 1024)}) {
+      auto blob = MakeBlob(a, 0, extra);
+      for (size_t i = pcf::kVulkanHeaderSize; i < blob.size(); ++i)
+        blob[i] = uint8_t(i * 37);
+      CHECK(pcf::WriteAtomically(main, blob.data(), blob.size()));
+      auto loaded = pcf::Load(main, a);
+      CHECK(loaded.status == pcf::LoadStatus::kLoaded && loaded.payload == blob);
+      WriteAll(main, blob);
+      loaded = pcf::Load(main, a);
+      CHECK(loaded.status == pcf::LoadStatus::kLegacyLoaded &&
+            loaded.payload == blob);
+    }
   }
 
   // Bounded: an absurd file is never read into memory.

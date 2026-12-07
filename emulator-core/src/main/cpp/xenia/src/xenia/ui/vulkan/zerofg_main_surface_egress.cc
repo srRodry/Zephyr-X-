@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/frame_stats.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -20,8 +21,11 @@
 #include <errno.h>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #endif
+
+DECLARE_bool(vulkan_present_timing_ext);
 
 namespace xe {
 namespace ui {
@@ -34,6 +38,26 @@ uint64_t EgressMonotonicTimeNs() {
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count());
 }
+
+#if (XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid)
+bool IsZeroFGPresentTimingExtEnabled() {
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.present_timing_ext", prop) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  return has_prop_override ? prop_override_value
+                           : cvars::vulkan_present_timing_ext;
+}
+#endif
 
 }  // namespace
 
@@ -166,7 +190,7 @@ ZeroFGMainSurfaceEgress::ZeroFGMainSurfaceEgress(
     VkSurfaceKHR surface, VkExtent2D extent, VkFormat format,
     uint32_t slot_count, bool elevated_priority, bool apocalypse_guard,
     bool free_output, bool vsync_quantizer, bool vsync_tight_reach,
-    std::function<void()> wake_owner)
+    bool vsync_retire, std::function<void()> wake_owner)
     : device_(device),
       producer_(producer),
       surface_(surface),
@@ -178,12 +202,18 @@ ZeroFGMainSurfaceEgress::ZeroFGMainSurfaceEgress(
       queue_family_(device->queue_family_graphics_compute()),
       queue_index_(device->queue_index_zerofg_main_surface_present()),
       timing_available_(device->vkGetPastPresentationTimingGOOGLE() !=
-                        nullptr),
+                            nullptr ||
+                        (device->extensions().ext_EXT_present_timing &&
+                         device->properties().presentTiming &&
+                         device->HasPresentTimingExtPfns())),
       apocalypse_guard_(apocalypse_guard && timing_available_),
       free_output_(free_output),
       vsync_quantizer_(vsync_quantizer && timing_available_),
-      tight_reach_(vsync_tight_reach) {
+      tight_reach_(vsync_tight_reach),
+      vsync_retire_(vsync_retire && free_output && vsync_quantizer &&
+                    timing_available_) {
   counters_.timing_available = timing_available_;
+  counters_.vsync_retire = vsync_retire_;
   counters_.apocalypse_guard = apocalypse_guard_;
   counters_.free_output = free_output_;
   counters_.vsync_quantizer = vsync_quantizer_;
@@ -535,8 +565,92 @@ bool ZeroFGMainSurfaceEgress::CreateSwapchain() {
   if (capabilities.maxImageCount) {
     image_count = std::min(image_count, capabilities.maxImageCount);
   }
+  active_timing_backend_ = PresentTimingBackend::kNone;
+  ext_timing_properties_counter_ = 0;
+  ext_time_domains_counter_ = 0;
+  ext_time_domain_ = {};
+  ext_stage_query_mask_ = 0;
+  ext_target_stage_ = 0;
+  ext_present_at_absolute_time_ = false;
+  ext_use_present_id2_ = false;
+  ext_use_present_id1_ = false;
+
+  const bool google_timing_supported =
+      device_->vkGetPastPresentationTimingGOOGLE() != nullptr;
+  bool ext_surface_supported = false;
+#ifdef VK_EXT_present_timing
+  bool ext_surface_present_at_absolute = false;
+  uint32_t ext_surface_stage_queries = 0;
+  bool surface_present_id2_supported = false;
+  if (device_->extensions().ext_EXT_present_timing &&
+      device_->properties().presentTiming &&
+      device_->HasPresentTimingExtPfns() &&
+      device_->vkGetPhysicalDeviceSurfaceCapabilities2KHR()) {
+    VkPhysicalDeviceSurfaceInfo2KHR surface_info = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+    surface_info.surface = surface_;
+    VkSurfaceCapabilities2KHR surface_caps2 = {
+        VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+    VkPresentTimingSurfaceCapabilitiesEXT timing_surface_caps = {
+        VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
+    surface_caps2.pNext = &timing_surface_caps;
+#ifdef VK_KHR_present_id2
+    VkSurfaceCapabilitiesPresentId2KHR id2_surface_caps = {
+        VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR};
+    if (device_->properties().presentId2) {
+      timing_surface_caps.pNext = &id2_surface_caps;
+    }
+#endif
+    if (device_->vkGetPhysicalDeviceSurfaceCapabilities2KHR()(
+            physical_device, &surface_info, &surface_caps2) == VK_SUCCESS) {
+      ext_surface_supported =
+          timing_surface_caps.presentTimingSupported != VK_FALSE;
+      ext_surface_present_at_absolute =
+          timing_surface_caps.presentAtAbsoluteTimeSupported != VK_FALSE;
+      ext_surface_stage_queries =
+          static_cast<uint32_t>(timing_surface_caps.presentStageQueries);
+#ifdef VK_KHR_present_id2
+      if (device_->properties().presentId2) {
+        surface_present_id2_supported =
+            id2_surface_caps.presentId2Supported != VK_FALSE;
+      }
+#endif
+    }
+  }
+#endif
+#ifdef VK_EXT_present_timing
+  const uint32_t ext_candidate_stage_mask =
+      SelectPreferredPresentStageQueryMask(ext_surface_stage_queries);
+  const bool ext_candidate_present_at_absolute =
+      device_->properties().presentAtAbsoluteTime &&
+      ext_surface_present_at_absolute;
+  const bool ext_candidate_present_id2 =
+      device_->properties().presentId2 && surface_present_id2_supported;
+  const bool ext_zerofg_ready = CanUseExtPresentTimingForZeroFG(
+      IsZeroFGPresentTimingExtEnabled(), device_->properties().presentTiming,
+      ext_surface_supported, device_->HasPresentTimingExtPfns(),
+      ext_candidate_present_at_absolute, ext_candidate_present_id2,
+      ext_candidate_stage_mask);
+#else
+  const bool ext_zerofg_ready = false;
+#endif
+  active_timing_backend_ = SelectPresentTimingBackend(
+      ext_zerofg_ready, device_->properties().presentTiming,
+      ext_surface_supported, device_->HasPresentTimingExtPfns(),
+      google_timing_supported);
+
   VkSwapchainCreateInfoKHR create_info = {
       VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+#ifdef VK_EXT_present_timing
+  if (active_timing_backend_ == PresentTimingBackend::kExtPresentTiming) {
+    create_info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+    if (device_->properties().presentId2 && surface_present_id2_supported) {
+      create_info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+    }
+#endif
+  }
+#endif
   create_info.surface = surface_;
   create_info.minImageCount = image_count;
   create_info.imageFormat = format_;
@@ -564,11 +678,91 @@ bool ZeroFGMainSurfaceEgress::CreateSwapchain() {
   create_info.clipped = VK_TRUE;
   create_info.oldSwapchain = VK_NULL_HANDLE;
   result = dfn.vkCreateSwapchainKHR(device, &create_info, nullptr, &swapchain_);
+#ifdef VK_EXT_present_timing
+  if (result != VK_SUCCESS &&
+      active_timing_backend_ == PresentTimingBackend::kExtPresentTiming) {
+    XELOGW(
+        "ZeroFGMainSurface vkCreateSwapchainKHR failed with "
+        "VK_EXT_present_timing ({}), falling back cleanly",
+        int32_t(result));
+    create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+    create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+#endif
+    active_timing_backend_ = SelectPresentTimingBackend(
+        false, false, false, false, google_timing_supported);
+    result =
+        dfn.vkCreateSwapchainKHR(device, &create_info, nullptr, &swapchain_);
+  }
+#endif
   if (result != VK_SUCCESS) {
     swapchain_ = VK_NULL_HANDLE;
     Fail(Failure::kSwapchainCreate, int32_t(result));
     return false;
   }
+  uint64_t refresh_cycle_ns = 0;
+#ifdef VK_EXT_present_timing
+  if (active_timing_backend_ == PresentTimingBackend::kExtPresentTiming) {
+    ext_stage_query_mask_ =
+        SelectPreferredPresentStageQueryMask(ext_surface_stage_queries);
+    ext_target_stage_ = SelectTargetTimePresentStage(ext_surface_stage_queries);
+    ext_present_at_absolute_time_ =
+        device_->properties().presentAtAbsoluteTime &&
+        ext_surface_present_at_absolute;
+    ext_use_present_id2_ =
+        device_->properties().presentId2 && surface_present_id2_supported;
+    ext_use_present_id1_ = false;
+    const VkResult queue_size_result =
+        device_->vkSetSwapchainPresentTimingQueueSizeEXT()(
+            device, swapchain_, kPresentTimingQueueSize);
+    RefreshExtSwapchainTimingMetadata();
+    if (queue_size_result != VK_SUCCESS || ext_stage_query_mask_ == 0 ||
+        !ext_present_at_absolute_time_ ||
+        !TimeDomainMatchesSteadyClock(ext_time_domain_) ||
+        !ext_use_present_id2_ ||
+        (!ext_use_present_id2_ && !ext_use_present_id1_)) {
+      XELOGW(
+          "ZeroFGMainSurface VK_EXT_present_timing swapchain setup incomplete "
+          "(queue_size_result={} mono={} abs={} id2={}), recreating swapchain "
+          "without PRESENT_TIMING_BIT_EXT",
+          int32_t(queue_size_result),
+          TimeDomainMatchesSteadyClock(ext_time_domain_),
+          ext_present_at_absolute_time_, ext_use_present_id2_);
+      ext_timing_properties_counter_ = 0;
+      ext_time_domains_counter_ = 0;
+      ext_time_domain_ = {};
+      ext_stage_query_mask_ = 0;
+      ext_target_stage_ = 0;
+      ext_present_at_absolute_time_ = false;
+      ext_use_present_id2_ = false;
+      ext_use_present_id1_ = false;
+      const PresentTimingBackend fallback_backend = SelectPresentTimingBackend(
+          false, false, false, false, google_timing_supported);
+      // Never reuse a PRESENT_TIMING_BIT_EXT swapchain under
+      // VK_GOOGLE_display_timing; recreate it cleanly without the EXT bits.
+      create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+      create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+#endif
+      create_info.oldSwapchain = swapchain_;
+      VkSwapchainKHR fallback_swapchain = VK_NULL_HANDLE;
+      const VkResult fallback_result = dfn.vkCreateSwapchainKHR(
+          device, &create_info, nullptr, &fallback_swapchain);
+      dfn.vkDestroySwapchainKHR(device, swapchain_, nullptr);
+      if (fallback_result != VK_SUCCESS) {
+        swapchain_ = VK_NULL_HANDLE;
+        active_timing_backend_ = PresentTimingBackend::kNone;
+        Fail(Failure::kSwapchainCreate, int32_t(fallback_result));
+        return false;
+      }
+      swapchain_ = fallback_swapchain;
+      active_timing_backend_ = fallback_backend;
+    } else {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      refresh_cycle_ns = counters_.refresh_cycle_now_ns;
+    }
+  }
+#endif
   uint32_t swapchain_image_count = 0;
   result = dfn.vkGetSwapchainImagesKHR(device, swapchain_,
                                        &swapchain_image_count, nullptr);
@@ -595,8 +789,8 @@ bool ZeroFGMainSurfaceEgress::CreateSwapchain() {
       return false;
     }
   }
-  uint64_t refresh_cycle_ns = 0;
-  if (timing_available_ && device_->vkGetRefreshCycleDurationGOOGLE()) {
+  if (active_timing_backend_ == PresentTimingBackend::kGoogleDisplayTiming &&
+      device_->vkGetRefreshCycleDurationGOOGLE()) {
     VkRefreshCycleDurationGOOGLE refresh = {};
     if (device_->vkGetRefreshCycleDurationGOOGLE()(device, swapchain_,
                                                    &refresh) == VK_SUCCESS) {
@@ -606,6 +800,8 @@ bool ZeroFGMainSurfaceEgress::CreateSwapchain() {
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     counters_.swapchain_ready = true;
+    counters_.timing_available =
+        (active_timing_backend_ != PresentTimingBackend::kNone);
     counters_.image_count = uint32_t(images_.size());
     counters_.refresh_cycle_ns = refresh_cycle_ns;
     counters_.refresh_cycle_now_ns = refresh_cycle_ns;
@@ -613,10 +809,11 @@ bool ZeroFGMainSurfaceEgress::CreateSwapchain() {
   XELOGI(
       "ZeroFGMainSurface swapchain created mode=FIFO images={} requested={} "
       "extent={}x{} format={} color_space={} usage=transfer_dst|color "
-      "queue=B:{} timing_available={} refresh_cycle_us={}",
+      "queue=B:{} timing_available={} timing_backend={} refresh_cycle_us={}",
       images_.size(), image_count, extent_.width, extent_.height,
-      int(format_), int(color_space), queue_index_, timing_available_,
-      refresh_cycle_ns / 1000);
+      int(format_), int(color_space), queue_index_,
+      active_timing_backend_ != PresentTimingBackend::kNone,
+      uint32_t(active_timing_backend_), refresh_cycle_ns / 1000);
   return true;
 #else
   return false;
@@ -650,6 +847,8 @@ void ZeroFGMainSurfaceEgress::DestroySwapchainAfterIdle() {
     dfn.vkDestroySwapchainKHR(device, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
   }
+  active_timing_backend_ = PresentTimingBackend::kNone;
+  ext_time_domain_ = {};
   for (VkSemaphore semaphore : render_done_) {
     if (semaphore != VK_NULL_HANDLE) {
       dfn.vkDestroySemaphore(device, semaphore, nullptr);
@@ -727,6 +926,18 @@ void ZeroFGMainSurfaceEgress::Serve() {
       DropUnpresented(superseded[i], true);
     }
     superseded_count = 0;
+    if (vsync_retire_ && RetireBehindSynthetic(request)) {
+      DropUnpresented(request, true);
+      continue;
+    }
+    if (vsync_retire_ && YieldToReal(request)) {
+      DropUnpresented(request, true);
+      continue;
+    }
+    if (vsync_retire_ && DrainBacklog(request)) {
+      DropUnpresented(request, true);
+      continue;
+    }
     bool probe = false;
     if (free_output_ && !PaceFreePresent(request, probe)) {
       Abandon(request);
@@ -1004,34 +1215,98 @@ bool ZeroFGMainSurfaceEgress::ServeRequest(const Request& request,
       // -1 is a valid already-signaled sync_file.
       context.copy_done_fd = copy_done_fd;
     }
-    VkPresentTimeGOOGLE present_time = {};
-    present_time.presentID = uint32_t(request.sequence_id);
     // The Apocalypse Guard may raise it; request.desired_present_ns stays the
-    // target-vs-actual telemetry reference.
-    present_time.desiredPresentTime =
+    // target-vs-actual telemetry reference. Late-swap is strictly disabled
+    // under ZeroFG so QuantizeToVsync preserves Real/Synthetic spacing.
+    uint64_t desired_present_ns =
         apocalypse_guard_ ? ShapeDesiredPresent(request, EgressMonotonicTimeNs())
                           : request.desired_present_ns;
     context.assigned_vsync_ns = 0;
     last_quantize_tight_only_ = false;
     if (vsync_quantizer_) {
-      present_time.desiredPresentTime =
-          QuantizeToVsync(present_time.desiredPresentTime,
-                          EgressMonotonicTimeNs(), context.assigned_vsync_ns);
+      const uint64_t shadow_previous_slot_ns = vsync_last_slot_ns_;
+      const uint64_t shadow_offset_before = vsync_offset_periods_;
+      const uint64_t shadow_target_ns = desired_present_ns;
+      desired_present_ns =
+          QuantizeToVsync(desired_present_ns, EgressMonotonicTimeNs(),
+                          context.assigned_vsync_ns);
+      if (request.synthetic && context.assigned_vsync_ns) {
+        Request judged = request;
+        judged.desired_present_ns = shadow_target_ns;
+        ShadowReserve(judged, shadow_previous_slot_ns, shadow_offset_before,
+                      context.assigned_vsync_ns);
+      }
     }
+    const uint32_t google_present_id =
+        NormalizeGooglePresentId32(request.sequence_id);
+    VkPresentTimeGOOGLE present_time = {};
+    present_time.presentID = google_present_id;
+    present_time.desiredPresentTime = desired_present_ns;
     VkPresentTimesInfoGOOGLE present_times = {
         VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
     present_times.swapchainCount = 1;
     present_times.pTimes = &present_time;
+#ifdef VK_EXT_present_timing
+    VkPresentTimingInfoEXT present_timing_ext = {
+        VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
+    VkPresentTimingsInfoEXT present_timings_ext = {
+        VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT};
+    const uint64_t present_id_64 = request.sequence_id;
+#ifdef VK_KHR_present_id2
+    VkPresentId2KHR present_id2 = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
+#endif
+#endif
     VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    present_info.pNext = timing_available_ ? &present_times : nullptr;
+    const PresentInfoTimingChain timing_chain =
+        SelectPresentInfoTimingChain(active_timing_backend_, true);
+    bool retried_without_pnext = false;
+#ifdef VK_EXT_present_timing
+    if (timing_chain == PresentInfoTimingChain::kExtOnly) {
+      const uint64_t ext_target_ns =
+          (ext_present_at_absolute_time_ &&
+           TimeDomainMatchesSteadyClock(ext_time_domain_))
+              ? desired_present_ns
+              : 0ull;
+      present_timing_ext.flags = 0;
+      present_timing_ext.targetTime = ext_target_ns;
+      present_timing_ext.timeDomainId = ext_time_domain_.time_domain_id;
+      present_timing_ext.presentStageQueries = ext_stage_query_mask_;
+      present_timing_ext.targetTimeDomainPresentStage =
+          ext_target_ns ? ext_target_stage_ : 0u;
+      present_timings_ext.swapchainCount = 1;
+      present_timings_ext.pTimingInfos = &present_timing_ext;
+#ifdef VK_KHR_present_id2
+      if (ext_use_present_id2_) {
+        present_id2.swapchainCount = 1;
+        present_id2.pPresentIds = &present_id_64;
+        present_timings_ext.pNext = &present_id2;
+      }
+#endif
+      present_info.pNext = &present_timings_ext;
+    } else
+#endif
+    if (timing_chain == PresentInfoTimingChain::kGoogleOnly) {
+      present_info.pNext = &present_times;
+    } else {
+      present_info.pNext = nullptr;
+    }
     present_info.waitSemaphoreCount = 1;
     present_info.pWaitSemaphores = &render_done_[image_index];
     present_info.swapchainCount = 1;
     present_info.pSwapchains = &swapchain_;
     present_info.pImageIndices = &image_index;
     present_call_ns = EgressMonotonicTimeNs();
-    const VkResult present_result =
+    VkResult present_result =
         dfn.vkQueuePresentKHR(queue.queue(), &present_info);
+#ifdef VK_EXT_present_timing
+    if (present_result == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
+      MaybePollTimings(true);
+      RefreshExtSwapchainTimingMetadata();
+      present_info.pNext = nullptr;
+      retried_without_pnext = true;
+      present_result = dfn.vkQueuePresentKHR(queue.queue(), &present_info);
+    }
+#endif
     present_ns = EgressMonotonicTimeNs();
     if (present_result == VK_SUCCESS ||
         present_result == VK_SUBOPTIMAL_KHR) {
@@ -1053,6 +1328,39 @@ bool ZeroFGMainSurfaceEgress::ServeRequest(const Request& request,
       Fail(Failure::kPresent, int32_t(present_result));
       keep_serving = false;
     }
+    // Capture timing-record eligibility outside the queue-acquisition scope
+    // via local variables declared above if needed; commit below.
+    if (presented && ShouldEnqueueTimingRecord(timing_chain, presented,
+                                               retried_without_pnext)) {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      TimingRecord& record = timing_records_[timing_record_next_];
+      if (active_timing_backend_ != PresentTimingBackend::kNone &&
+          record.used && !record.resolved) {
+        // Android keeps a short timing history; a record overwritten before
+        // its timing came back is counted, never invented.
+        ++counters_.timings_missing;
+        if (!record.synthetic) {
+          ++latency_batch_.real_missing;
+        }
+      }
+      record.used = true;
+      record.resolved = false;
+      record.present_id_64bit =
+          (timing_chain == PresentInfoTimingChain::kExtOnly);
+      record.present_id = record.present_id_64bit
+                              ? request.sequence_id
+                              : uint64_t(google_present_id);
+      record.sequence_id = request.sequence_id;
+      record.synthetic = request.synthetic;
+      record.source_id = request.source_id;
+      record.issue_time_ns = request.issue_time_ns;
+      record.desired_ns = request.desired_present_ns;
+      record.present_ns = present_ns;
+      record.ready_ns = 0;
+      record.assigned_vsync_ns = context.assigned_vsync_ns;
+      record.tight_only = last_quantize_tight_only_;
+      timing_record_next_ = (timing_record_next_ + 1) % timing_records_.size();
+    }
   }
   context.presented = presented;
   if (free_output_ && present_call_ns && present_ns >= present_call_ns) {
@@ -1069,33 +1377,25 @@ bool ZeroFGMainSurfaceEgress::ServeRequest(const Request& request,
         latency_generation_ != request.latency_generation) {
       ++latency_batch_.invalid;
     }
-    TimingRecord& record = timing_records_[timing_record_next_];
-    if (timing_available_ && record.used && !record.resolved) {
-      // Android keeps a short timing history; a record overwritten before
-      // its timing came back is counted, never invented.
-      ++counters_.timings_missing;
-      if (!record.synthetic) {
-        ++latency_batch_.real_missing;
-      }
+    if (request.synthetic) {
+      ++shadow_synthetics_presented_;
+    } else {
+      ++shadow_reals_presented_;
+      shadow_need_p50_ns_ = request.d_need_p50_ns;
+      shadow_need_p95_ns_ = request.d_need_p95_ns;
+      shadow_need_samples_ = request.d_need_samples;
+      shadow_margin_ns_ = request.d_margin_ns;
+      shadow_snaps_ = request.vsync_snaps;
+      shadow_snaps_skipped_ = request.vsync_snaps_skipped;
     }
-    record.used = true;
-    record.resolved = false;
-    record.present_id = uint32_t(request.sequence_id);
-    record.sequence_id = request.sequence_id;
-    record.synthetic = request.synthetic;
-    record.source_id = request.source_id;
-    record.issue_time_ns = request.issue_time_ns;
-    record.desired_ns = request.desired_present_ns;
-    record.present_ns = present_ns;
-    record.ready_ns = 0;
-    record.assigned_vsync_ns = context.assigned_vsync_ns;
-    record.tight_only = last_quantize_tight_only_;
+    if (request.operated_depth_ns) {
+      shadow_depth_ns_ = request.operated_depth_ns;
+    }
     if (request.desired_present_ns) {
       present_call_vs_desired_ns_.Add(BiasSigned(
           int64_t(present_call_ns) - int64_t(request.desired_present_ns)));
     }
     present_call_ns_.Add(present_ns - present_call_ns);
-    timing_record_next_ = (timing_record_next_ + 1) % timing_records_.size();
     ++counters_.presents;
     if (request.synthetic) {
       ++counters_.presents_synthetic;
@@ -1581,6 +1881,15 @@ uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
                                          copy_tail_ns) +
                                 kVsyncLatchMarginNs)
             : sum_reach_ns;
+  // The grid for the presenter's vsync snap (VsyncGrid): the vsync lattice and
+  // the lead an output needs from its present call to its first reachable vsync.
+  grid_anchor_ns_.store(anchor_ns, std::memory_order_relaxed);
+  grid_period_ns_.store(period_ns, std::memory_order_relaxed);
+  grid_lead_ns_.store(
+      (tight ? std::max(period_ns + kCompositorLeadExtraNs, copy_tail_ns)
+             : copy_ns + period_ns) +
+          kVsyncLatchMarginNs,
+      std::memory_order_relaxed);
   uint64_t slot_ns =
       vsync_at_or_after(target_ns) + vsync_offset_periods_ * period_ns;
   bool reanchored = false;
@@ -1633,6 +1942,118 @@ uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
   }
   // Half a refresh before the vsync: the compositor targets exactly this one.
   return slot_ns - period_ns / 2;
+}
+
+bool ZeroFGMainSurfaceEgress::RetireBehindSynthetic(const Request& request) {
+  // The quantizer's own state, on this thread: the same lattice QuantizeToVsync
+  // will place this output on. Not while a limiter paces the presents (the
+  // quantizer then is not what decides) or before the lattice is known.
+  if (limiter_period_ns_ || limiter_block_streak_ || !vsync_anchor_ns_ ||
+      !vsync_last_slot_ns_) {
+    vsync_behind_streak_ = 0;
+    return false;
+  }
+  uint64_t period_ns = 0;
+  uint64_t copy_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    period_ns = counters_.refresh_cycle_now_ns;
+    if (copy_residence_ns_.count()) {
+      copy_ns = copy_residence_ns_.Quantile(50, 100);
+    }
+  }
+  if (!period_ns) {
+    vsync_behind_streak_ = 0;
+    return false;
+  }
+  const uint64_t anchor_ns = vsync_anchor_ns_;
+  const uint64_t target_ns = request.desired_present_ns;
+  const uint64_t at_or_after_ns =
+      target_ns <= anchor_ns
+          ? anchor_ns - (anchor_ns - target_ns) / period_ns * period_ns
+          : anchor_ns +
+                (target_ns - anchor_ns + period_ns - 1) / period_ns * period_ns;
+  const uint64_t slot_ns = at_or_after_ns + vsync_offset_periods_ * period_ns;
+  // Pushed-phase shed (2026-11-27, ARMSX2 at a 30 lock on 60 Hz): a phase the
+  // reach pushed stays pushed when every vsync has an output (one output per
+  // refresh), since QuantizeToVsync only sheds into a free vsync. The outputs
+  // there were ready ~36 ms before their vsync, holding 1-2 vsyncs of
+  // latency for nothing. When the output after this Synthetic (its target one
+  // quantum later, presented around its target) would reach this Synthetic's
+  // vsync under the tight reach, for kVsyncShedStreak outputs in a row, the
+  // Synthetic is dropped and the phase sheds one refresh into its vsync.
+  if (request.synthetic && vsync_offset_periods_ &&
+      tight_reach_.load(std::memory_order_relaxed) && request.output_quantum_ns &&
+      slot_ns >= vsync_last_slot_ns_ + period_ns / 2) {
+    uint64_t copy_tail_ns = 0;
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      if (copy_residence_ns_.count()) {
+        copy_tail_ns = copy_residence_ns_.Quantile(90, 100);
+      }
+    }
+    const uint64_t next_present_ns = target_ns + request.output_quantum_ns;
+    const uint64_t next_reach_target_ns =
+        next_present_ns +
+        std::max(period_ns + kCompositorLeadExtraNs, copy_tail_ns) +
+        kVsyncLatchMarginNs;
+    const uint64_t next_reach_ns =
+        next_reach_target_ns <= anchor_ns
+            ? anchor_ns - (anchor_ns - next_reach_target_ns) / period_ns * period_ns
+            : anchor_ns + (next_reach_target_ns - anchor_ns + period_ns - 1) /
+                              period_ns * period_ns;
+    if (slot_ns + period_ns / 2 >= next_reach_ns) {
+      if (++vsync_shed_streak_ >= kVsyncShedStreak) {
+        vsync_shed_streak_ = 0;
+        --vsync_offset_periods_;
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        ++counters_.vsync_retired;
+        return true;
+      }
+    } else {
+      vsync_shed_streak_ = 0;
+    }
+  } else if (!vsync_offset_periods_) {
+    vsync_shed_streak_ = 0;
+  }
+  // Behind: the vsync this output's tick maps to is the previous present's,
+  // or an earlier one; QuantizeToVsync would push it to the next.
+  if (slot_ns >= vsync_last_slot_ns_ + period_ns / 2) {
+    vsync_behind_streak_ = 0;
+    return false;
+  }
+  ++vsync_behind_streak_;
+  const bool pushed = vsync_offset_periods_ != 0;
+  if (!request.synthetic || (!pushed && vsync_behind_streak_ < 2)) {
+    return false;
+  }
+  // Only a schedule that is late, not a copy that is: the vsync this output
+  // leaves free must be within the next output's reach with a refresh to
+  // spare (QuantizeToVsync's sum reach), else the next one would push the
+  // phase forward again and the dropped frame would buy nothing.
+  const uint64_t now_ns = EgressMonotonicTimeNs();
+  const uint64_t reach_target_ns =
+      now_ns + copy_ns + period_ns + kVsyncLatchMarginNs;
+  const uint64_t reach_ns =
+      reach_target_ns <= anchor_ns
+          ? anchor_ns - (anchor_ns - reach_target_ns) / period_ns * period_ns
+          : anchor_ns + (reach_target_ns - anchor_ns + period_ns - 1) /
+                            period_ns * period_ns;
+  if (vsync_last_slot_ns_ + period_ns < reach_ns + period_ns) {
+    return false;
+  }
+  if (pushed) {
+    --vsync_offset_periods_;
+  }
+  vsync_behind_streak_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    ++counters_.vsync_retired;
+    if (!pushed) {
+      ++counters_.vsync_retired_unpushed;
+    }
+  }
+  return true;
 }
 
 void ZeroFGMainSurfaceEgress::DropUnpresented(const Request& request,
@@ -1744,30 +2165,24 @@ void ZeroFGMainSurfaceEgress::PollCopyCompletions() {
 #endif
 }
 
-void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
-  const uint64_t now_ns = EgressMonotonicTimeNs();
-  // The window partitions observations, not the overlapping SampleWindows in
-  // Stats. Raw batches can therefore be pooled without averaging percentiles.
-  MaybeLogLatencyBatch(now_ns);
-  if (!timing_available_ || swapchain_ == VK_NULL_HANDLE) {
+void ZeroFGMainSurfaceEgress::RefreshExtSwapchainTimingMetadata() {
+#ifdef VK_EXT_present_timing
+  if (swapchain_ == VK_NULL_HANDLE ||
+      active_timing_backend_ != PresentTimingBackend::kExtPresentTiming ||
+      !device_->HasPresentTimingExtPfns()) {
     return;
   }
-  if (!force && now_ns < next_timing_poll_ns_) {
-    return;
-  }
-  next_timing_poll_ns_ = now_ns + 4000000ull;
-  if (now_ns >= next_refresh_poll_ns_ &&
-      device_->vkGetRefreshCycleDurationGOOGLE()) {
-    // The display mode can change under us (60 <-> 120): sample it twice a
-    // second so the intervals can be read against the live refresh.
-    next_refresh_poll_ns_ = now_ns + 500000000ull;
-    VkRefreshCycleDurationGOOGLE refresh = {};
-    if (device_->vkGetRefreshCycleDurationGOOGLE()(
-            device_->device(), swapchain_, &refresh) == VK_SUCCESS &&
-        refresh.refreshDuration) {
+  const VkDevice device = device_->device();
+  VkSwapchainTimingPropertiesEXT timing_props = {
+      VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
+  uint64_t timing_counter = ext_timing_properties_counter_;
+  if (device_->vkGetSwapchainTimingPropertiesEXT()(
+          device, swapchain_, &timing_props, &timing_counter) == VK_SUCCESS) {
+    ext_timing_properties_counter_ = timing_counter;
+    if (timing_props.refreshDuration) {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       const uint64_t previous_ns = counters_.refresh_cycle_now_ns;
-      const uint64_t current_ns = refresh.refreshDuration;
+      const uint64_t current_ns = timing_props.refreshDuration;
       const uint64_t change_ns = current_ns > previous_ns
                                      ? current_ns - previous_ns
                                      : previous_ns - current_ns;
@@ -1777,10 +2192,172 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
       counters_.refresh_cycle_now_ns = current_ns;
     }
   }
-  std::array<VkPastPresentationTimingGOOGLE, 16> timings = {};
-  uint32_t count = uint32_t(timings.size());
-  const VkResult result = device_->vkGetPastPresentationTimingGOOGLE()(
-      device_->device(), swapchain_, &count, timings.data());
+  const auto disable_ext_timing_after_refresh_failure = [this]() {
+    ext_time_domain_ = {};
+    // Do not fall back to VK_GOOGLE_display_timing on an active swapchain
+    // created with VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT.
+    active_timing_backend_ = PresentTimingBackend::kNone;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    counters_.timing_available = false;
+  };
+  VkSwapchainTimeDomainPropertiesEXT domain_props = {
+      VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT};
+  uint64_t domains_counter = ext_time_domains_counter_;
+  VkResult domain_result = device_->vkGetSwapchainTimeDomainPropertiesEXT()(
+      device, swapchain_, &domain_props, &domains_counter);
+  if ((domain_result != VK_SUCCESS && domain_result != VK_INCOMPLETE) ||
+      domain_props.timeDomainCount == 0) {
+    disable_ext_timing_after_refresh_failure();
+    return;
+  }
+  std::vector<VkTimeDomainKHR> domains(domain_props.timeDomainCount);
+  std::vector<uint64_t> domain_ids(domain_props.timeDomainCount);
+  domain_props.pTimeDomains = domains.data();
+  domain_props.pTimeDomainIds = domain_ids.data();
+  domain_result = device_->vkGetSwapchainTimeDomainPropertiesEXT()(
+      device, swapchain_, &domain_props, &domains_counter);
+  if (domain_result != VK_SUCCESS && domain_result != VK_INCOMPLETE) {
+    disable_ext_timing_after_refresh_failure();
+    return;
+  }
+  const size_t count =
+      std::min<size_t>(domain_props.timeDomainCount, domains.size());
+  const SelectedTimeDomain selected =
+      SelectPreferredVkTimeDomain(domains.data(), domain_ids.data(), count);
+  if (!TimeDomainMatchesSteadyClock(selected)) {
+    disable_ext_timing_after_refresh_failure();
+    return;
+  }
+  ext_time_domain_ = selected;
+  ext_time_domains_counter_ = domains_counter;
+#endif
+}
+
+void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
+  const uint64_t now_ns = EgressMonotonicTimeNs();
+  // The window partitions observations, not the overlapping SampleWindows in
+  // Stats. Raw batches can therefore be pooled without averaging percentiles.
+  MaybeLogLatencyBatch(now_ns);
+  if (active_timing_backend_ == PresentTimingBackend::kNone ||
+      swapchain_ == VK_NULL_HANDLE) {
+    return;
+  }
+  if (!force && now_ns < next_timing_poll_ns_) {
+    return;
+  }
+  next_timing_poll_ns_ = now_ns + 4000000ull;
+  if (now_ns >= next_refresh_poll_ns_) {
+    // The display mode can change under us (60 <-> 120): sample it twice a
+    // second so the intervals can be read against the live refresh.
+    next_refresh_poll_ns_ = now_ns + 500000000ull;
+#ifdef VK_EXT_present_timing
+    if (active_timing_backend_ == PresentTimingBackend::kExtPresentTiming) {
+      RefreshExtSwapchainTimingMetadata();
+    } else
+#endif
+    if (active_timing_backend_ == PresentTimingBackend::kGoogleDisplayTiming &&
+        device_->vkGetRefreshCycleDurationGOOGLE()) {
+      VkRefreshCycleDurationGOOGLE refresh = {};
+      if (device_->vkGetRefreshCycleDurationGOOGLE()(
+              device_->device(), swapchain_, &refresh) == VK_SUCCESS &&
+          refresh.refreshDuration) {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        const uint64_t previous_ns = counters_.refresh_cycle_now_ns;
+        const uint64_t current_ns = refresh.refreshDuration;
+        const uint64_t change_ns = current_ns > previous_ns
+                                       ? current_ns - previous_ns
+                                       : previous_ns - current_ns;
+        if (previous_ns && change_ns * 8 > previous_ns) {
+          ++counters_.refresh_mode_changes;
+        }
+        counters_.refresh_cycle_now_ns = current_ns;
+      }
+    }
+  }
+  struct ObservedPastTiming {
+    uint64_t present_id = 0;
+    uint64_t actual_ns = 0;
+    uint64_t earliest_ns = 0;
+    int64_t margin_ns = 0;
+    bool has_margin = false;
+    bool is_64bit = false;
+  };
+  std::array<ObservedPastTiming, 16> observed = {};
+  uint32_t observed_count = 0;
+  VkResult result = VK_SUCCESS;
+#ifdef VK_EXT_present_timing
+  if (active_timing_backend_ == PresentTimingBackend::kExtPresentTiming) {
+    std::array<std::array<VkPresentStageTimeEXT, 4>, 16> stage_storage = {};
+    std::array<VkPastPresentationTimingEXT, 16> ext_timings = {};
+    for (size_t i = 0; i < ext_timings.size(); ++i) {
+      ext_timings[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+      ext_timings[i].presentStageCount = uint32_t(stage_storage[i].size());
+      ext_timings[i].pPresentStages = stage_storage[i].data();
+    }
+    VkPastPresentationTimingInfoEXT query_info = {
+        VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT};
+    // Request strictly complete, in-order reports (never partial or out-of-order
+    // results that could falsely mark older presents as overtaken).
+    query_info.flags = 0;
+    query_info.swapchain = swapchain_;
+    VkPastPresentationTimingPropertiesEXT past_props = {
+        VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT};
+    past_props.presentationTimingCount = uint32_t(ext_timings.size());
+    past_props.pPresentationTimings = ext_timings.data();
+    result = device_->vkGetPastPresentationTimingEXT()(
+        device_->device(), &query_info, &past_props);
+    const bool queue_full = result == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT;
+    const bool need_ext_refresh = ShouldRefreshSwapchainTimingMetadata(
+        ext_timing_properties_counter_, past_props.timingPropertiesCounter,
+        ext_time_domains_counter_, past_props.timeDomainsCounter, queue_full);
+    if (need_ext_refresh) {
+      RefreshExtSwapchainTimingMetadata();
+    }
+    if ((result == VK_SUCCESS || result == VK_INCOMPLETE || queue_full) &&
+        active_timing_backend_ == PresentTimingBackend::kExtPresentTiming &&
+        TimeDomainMatchesSteadyClock(ext_time_domain_)) {
+      const uint32_t raw_count = std::min(past_props.presentationTimingCount,
+                                          uint32_t(ext_timings.size()));
+      uint64_t refresh_now = 0;
+      {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        refresh_now = counters_.refresh_cycle_now_ns;
+      }
+      for (uint32_t i = 0; i < raw_count; ++i) {
+        const UnifiedPastPresentationTiming conv =
+            ConvertVkPastPresentationTimingEXT(ext_timings[i], refresh_now);
+        if (IsCompleteMonotonicPastPresentationTiming(conv, ext_time_domain_)) {
+          observed[observed_count++] = {
+              conv.present_id, conv.actual_present_time_ns,
+              conv.earliest_present_time_ns, 0, false, true};
+        }
+      }
+      if (queue_full) {
+        result = VK_SUCCESS;
+      }
+    } else if (queue_full) {
+      result = VK_SUCCESS;
+    }
+  } else
+#endif
+  {
+    if (!device_->vkGetPastPresentationTimingGOOGLE()) {
+      return;
+    }
+    std::array<VkPastPresentationTimingGOOGLE, 16> timings = {};
+    uint32_t count = uint32_t(timings.size());
+    result = device_->vkGetPastPresentationTimingGOOGLE()(
+        device_->device(), swapchain_, &count, timings.data());
+    if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
+      count = std::min(count, uint32_t(timings.size()));
+      for (uint32_t i = 0; i < count; ++i) {
+        observed[observed_count++] = {
+            uint64_t(timings[i].presentID), timings[i].actualPresentTime,
+            timings[i].earliestPresentTime, int64_t(timings[i].presentMargin),
+            true, false};
+      }
+    }
+  }
   const uint64_t timing_observation_ns = EgressMonotonicTimeNs();
   std::lock_guard<std::mutex> lock(stats_mutex_);
   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
@@ -1790,9 +2367,8 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
     }
     return;
   }
-  count = std::min(count, uint32_t(timings.size()));
-  for (uint32_t i = 0; i < count; ++i) {
-    const VkPastPresentationTimingGOOGLE& timing = timings[i];
+  for (uint32_t i = 0; i < observed_count; ++i) {
+    const ObservedPastTiming& timing = observed[i];
     TimingRecord* record = nullptr;
     for (size_t offset = 1; offset <= timing_records_.size(); ++offset) {
       TimingRecord& candidate =
@@ -1800,7 +2376,7 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
                            offset) %
                           timing_records_.size()];
       if (candidate.used && !candidate.resolved &&
-          candidate.present_id == timing.presentID) {
+          candidate.present_id == timing.present_id) {
         record = &candidate;
         break;
       }
@@ -1816,7 +2392,8 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
     // reported, most likely dropped by the compositor.
     for (TimingRecord& older : timing_records_) {
       if (older.used && !older.resolved &&
-          int32_t(older.present_id - timing.presentID) < 0) {
+          IsOlderPresentId(older.present_id, timing.present_id,
+                           timing.is_64bit)) {
         older.resolved = true;
         ++counters_.overtaken;
         if (!older.synthetic) {
@@ -1826,15 +2403,17 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
     }
     // Observation only: the actual time never moves a target, a floor or
     // the next desired time.
-    const uint64_t actual_ns = timing.actualPresentTime;
+    const uint64_t actual_ns = timing.actual_ns;
     if (record->synthetic) {
       ++latency_batch_.synthetic_timed;
     } else {
       ObserveRealLatency(*record, actual_ns, timing_observation_ns);
     }
-    present_margin_ns_.Add(BiasSigned(int64_t(timing.presentMargin)));
-    if (timing.earliestPresentTime && actual_ns >= timing.earliestPresentTime) {
-      const uint64_t earliest_gap_ns = actual_ns - timing.earliestPresentTime;
+    if (timing.has_margin) {
+      present_margin_ns_.Add(BiasSigned(timing.margin_ns));
+    }
+    if (timing.earliest_ns && actual_ns >= timing.earliest_ns) {
+      const uint64_t earliest_gap_ns = actual_ns - timing.earliest_ns;
       earliest_gap_ns_.Add(earliest_gap_ns);
       if (counters_.refresh_cycle_now_ns &&
           earliest_gap_ns * 2 >= counters_.refresh_cycle_now_ns) {
@@ -1933,6 +2512,45 @@ void ZeroFGMainSurfaceEgress::ObserveRealLatency(const TimingRecord& record,
   latency_last_source_id_ = record.source_id;
   latency_last_issue_ns_ = record.issue_time_ns;
   latency_last_shown_ns_ = actual_ns;
+  // Shadow: B's predicted vsync against the one it got, and the tripwire.
+  bool predicted = false;
+  for (ShadowPrediction& prediction : shadow_predictions_) {
+    if (prediction.source_id && prediction.source_id == record.source_id) {
+      if (shadow_errors_ns_.size() < 4096) {
+        shadow_errors_ns_.push_back(int64_t(actual_ns) -
+                                    int64_t(prediction.predicted_ns));
+      }
+      prediction = {};
+      predicted = true;
+      break;
+    }
+  }
+  if (!predicted && shadow_synthetics_judged_) {
+    ++shadow_error_unmatched_;
+  }
+  if (shadow_depth_ns_ &&
+      actual_ns - record.issue_time_ns > shadow_depth_ns_ + kShadowTripNs) {
+    ++shadow_would_trip_;
+  }
+  // The tripwire (active): the Real's egress lag, target to actualPresentTime.
+  if (vsync_retire_ && record.desired_ns && actual_ns > record.desired_ns) {
+    const uint64_t period_ns = grid_period_ns_.load(std::memory_order_relaxed);
+    if (period_ns && actual_ns - record.desired_ns > kTripPeriods * period_ns) {
+      if (now_ns >= trip_hold_until_ns_) {
+        ++trips_;
+      }
+      trip_hold_until_ns_ = now_ns + kTripHoldPeriods * period_ns;
+    }
+  }
+  if (record.desired_ns && record.assigned_vsync_ns &&
+      shadow_lattice_ns_.size() < 4096) {
+    shadow_lattice_ns_.push_back(int64_t(record.desired_ns) -
+                                 int64_t(record.issue_time_ns));
+    shadow_quantizer_ns_.push_back(int64_t(record.assigned_vsync_ns) -
+                                   int64_t(record.desired_ns));
+    shadow_display_ns_.push_back(int64_t(actual_ns) -
+                                 int64_t(record.assigned_vsync_ns));
+  }
   if (latency_batch_.samples == LatencyBatch::kCapacity) {
     ++latency_batch_.overflow;
     return;
@@ -1947,6 +2565,279 @@ void ZeroFGMainSurfaceEgress::ObserveRealLatency(const TimingRecord& record,
   latency_batch_.shown_last_ns = actual_ns;
   latency_batch_.samples_ns[latency_batch_.samples++] =
       actual_ns - record.issue_time_ns;
+}
+
+bool ZeroFGMainSurfaceEgress::YieldToReal(const Request& request) {
+  if (!request.synthetic) {
+    return false;
+  }
+  if (trip_hold_until_ns_ && EgressMonotonicTimeNs() < trip_hold_until_ns_) {
+    ++trip_held_synthetic_;
+    return true;
+  }
+  if (!request.next_real_offset_ns || !request.output_quantum_ns ||
+      !request.desired_present_ns || limiter_period_ns_ ||
+      limiter_block_streak_ || !vsync_anchor_ns_) {
+    return false;
+  }
+  uint64_t period_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    period_ns = counters_.refresh_cycle_now_ns;
+  }
+  if (!period_ns) {
+    return false;
+  }
+  // Over capacity: outputs spaced closer than a refresh (ARMSX2 at 60 fps
+  // x2 on 60 Hz, 2026-11-27: the S that got through re-formed a chain of Reals
+  // the backlog drain then cut 2-6 Reals a second out of). Below it, only the
+  // last Synthetic before B is judged, by the reserve.
+  const bool over_capacity =
+      request.output_quantum_ns * 20 < period_ns * 19;
+  if (!over_capacity &&
+      request.next_real_offset_ns != request.output_quantum_ns) {
+    return false;
+  }
+  const uint64_t anchor_ns = vsync_anchor_ns_;
+  const auto vsync_at_or_after = [anchor_ns, period_ns](uint64_t t) {
+    if (t <= anchor_ns) {
+      return anchor_ns - (anchor_ns - t) / period_ns * period_ns;
+    }
+    return anchor_ns + (t - anchor_ns + period_ns - 1) / period_ns * period_ns;
+  };
+  const uint64_t offset_ns = vsync_offset_periods_ * period_ns;
+  const auto after = [&](uint64_t own_ns, uint64_t last_ns) {
+    return last_ns && own_ns < last_ns + period_ns / 2 ? last_ns + period_ns
+                                                       : own_ns;
+  };
+  const uint64_t s_slot_ns =
+      after(vsync_at_or_after(request.desired_present_ns) + offset_ns,
+            vsync_last_slot_ns_);
+  const uint64_t b_own_ns =
+      vsync_at_or_after(request.desired_present_ns +
+                        request.next_real_offset_ns) + offset_ns;
+  const uint64_t b_with_ns = after(b_own_ns, s_slot_ns);
+  const uint64_t b_without_ns = after(b_own_ns, vsync_last_slot_ns_);
+  const bool delays_b = b_with_ns > b_without_ns + period_ns / 2;
+  if (over_capacity) {
+    if (!delays_b) {
+      return false;
+    }
+    ++yielded_synthetic_;
+    return true;
+  }
+  if (!delays_b || !request.issue_time_ns || !request.operated_depth_ns ||
+      b_with_ns <= request.issue_time_ns ||
+      b_with_ns - request.issue_time_ns <=
+          request.operated_depth_ns + kShadowReserveNs) {
+    reserve_streak_ = 0;
+    return false;
+  }
+  if (++reserve_streak_ < kReserveStreak) {
+    return false;
+  }
+  reserve_streak_ = 0;
+  ++reserved_synthetic_;
+  return true;
+}
+
+bool ZeroFGMainSurfaceEgress::DrainBacklog(const Request& request) {
+  if (limiter_period_ns_ || limiter_block_streak_ || !vsync_anchor_ns_ ||
+      !vsync_last_slot_ns_ || !request.desired_present_ns) {
+    backlog_streak_ = 0;
+    return false;
+  }
+  uint64_t period_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    period_ns = counters_.refresh_cycle_now_ns;
+  }
+  if (!period_ns) {
+    backlog_streak_ = 0;
+    return false;
+  }
+  const uint64_t anchor_ns = vsync_anchor_ns_;
+  const uint64_t target_ns = request.desired_present_ns;
+  const uint64_t at_or_after_ns =
+      target_ns <= anchor_ns
+          ? anchor_ns - (anchor_ns - target_ns) / period_ns * period_ns
+          : anchor_ns +
+                (target_ns - anchor_ns + period_ns - 1) / period_ns * period_ns;
+  // The output's own vsync (its tick and the quantizer's phase), and how far
+  // the previous present's vsync chains it past that.
+  const uint64_t own_ns = at_or_after_ns + vsync_offset_periods_ * period_ns;
+  const uint64_t chained_ns = vsync_last_slot_ns_ + period_ns;
+  if (chained_ns < own_ns + kBacklogDrainPeriods * period_ns) {
+    backlog_streak_ = 0;
+    return false;
+  }
+  if (++backlog_streak_ < kBacklogDrainStreak) {
+    return false;
+  }
+  backlog_streak_ = 0;
+  if (request.synthetic) {
+    ++backlog_drained_synthetic_;
+  } else {
+    ++backlog_drained_real_;
+  }
+  return true;
+}
+
+void ZeroFGMainSurfaceEgress::ShadowReserve(const Request& request,
+                                            uint64_t previous_slot_ns,
+                                            uint64_t offset_before,
+                                            uint64_t synthetic_slot_ns) {
+  if (!request.next_real_offset_ns || !request.issue_time_ns ||
+      !request.desired_present_ns) {
+    return;
+  }
+  uint64_t period_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    period_ns = counters_.refresh_cycle_now_ns;
+  }
+  const uint64_t anchor_ns = vsync_anchor_ns_;
+  if (!period_ns || !anchor_ns) {
+    return;
+  }
+  const auto vsync_at_or_after = [anchor_ns, period_ns](uint64_t t) {
+    if (t <= anchor_ns) {
+      return anchor_ns - (anchor_ns - t) / period_ns * period_ns;
+    }
+    return anchor_ns + (t - anchor_ns + period_ns - 1) / period_ns * period_ns;
+  };
+  // B's vsync as QuantizeToVsync would place it after a given previous
+  // present (its copy's reach left out: B's copy has not started yet).
+  const uint64_t b_target_ns =
+      request.desired_present_ns + request.next_real_offset_ns;
+  const auto place_b = [&](uint64_t last_slot_ns, uint64_t offset) {
+    uint64_t slot_ns = vsync_at_or_after(b_target_ns) + offset * period_ns;
+    if (last_slot_ns && slot_ns < last_slot_ns + period_ns / 2) {
+      slot_ns = last_slot_ns + period_ns;
+    }
+    return slot_ns;
+  };
+  const uint64_t with_ns = place_b(synthetic_slot_ns, vsync_offset_periods_);
+  const uint64_t without_ns = place_b(previous_slot_ns, offset_before);
+  ++shadow_synthetics_judged_;
+  if (with_ns > without_ns + period_ns / 2) {
+    ++shadow_would_delay_;
+    if (shadow_depth_ns_ && with_ns > request.issue_time_ns &&
+        with_ns - request.issue_time_ns > shadow_depth_ns_ + kShadowReserveNs) {
+      ++shadow_would_cut_;
+    }
+  }
+  // The last Synthetic before B owns the prediction (x3 / x4: k = n - 1).
+  for (ShadowPrediction& prediction : shadow_predictions_) {
+    if (prediction.source_id == request.source_id) {
+      prediction.predicted_ns = with_ns;
+      return;
+    }
+  }
+  shadow_predictions_[shadow_prediction_next_] = {request.source_id, with_ns};
+  shadow_prediction_next_ =
+      (shadow_prediction_next_ + 1) % shadow_predictions_.size();
+}
+
+void ZeroFGMainSurfaceEgress::LogSummary(
+    uint64_t window_ns, uint64_t refresh_ns,
+    const std::array<uint64_t, LatencyBatch::kCapacity>& sorted) {
+  const double seconds = double(window_ns) / 1e9;
+  if (seconds <= 0.5) {
+    return;
+  }
+  const auto ms = [](double ns) { return ns / 1e6; };
+  const size_t samples = latency_batch_.samples;
+  const auto age_ms = [&](size_t percent) -> double {
+    if (!samples) return 0.0;
+    const size_t rank = (samples * percent + 99) / 100;
+    return ms(double(sorted[std::min(samples - 1, rank ? rank - 1 : size_t(0))]));
+  };
+  std::vector<int64_t> errors = shadow_errors_ns_;
+  std::sort(errors.begin(), errors.end());
+  const auto error_ms = [&](size_t percent) -> double {
+    if (errors.empty()) return 0.0;
+    const size_t rank = (errors.size() * percent + 99) / 100;
+    return ms(double(errors[std::min(errors.size() - 1, rank ? rank - 1 : size_t(0))]));
+  };
+  std::string age = samples ? fmt::format("Real age p50/p99 {:.1f}/{:.1f} ms ({} timed)",
+                                          age_ms(50), age_ms(99), samples)
+                            : std::string("Real age not measured (no display timing)");
+  std::string prediction =
+      errors.empty() ? std::string("prediction not measured")
+                     : fmt::format("B prediction error p1/p50/p99 {:+.1f}/{:+.1f}/{:+.1f} ms ({} matched, {} not)",
+                                   error_ms(1), error_ms(50), error_ms(99), errors.size(),
+                                   shadow_error_unmatched_);
+  std::string need =
+      shadow_need_samples_
+          ? fmt::format("D_need p50/p95 {:.1f}/{:.1f} ms ({} samples), F {:.1f} ms", ms(double(shadow_need_p50_ns_)),
+                        ms(double(shadow_need_p95_ns_)), shadow_need_samples_, ms(double(shadow_margin_ns_)))
+          : fmt::format("D_need not learned yet, F {:.1f} ms", ms(double(shadow_margin_ns_)));
+  const auto median_ms = [&](std::vector<int64_t>& values) -> double {
+    if (values.empty()) return 0.0;
+    std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+    return ms(double(values[values.size() / 2]));
+  };
+  uint64_t retired = 0, reanchor = 0, absorbed = 0, refused = 0;
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    retired = counters_.vsync_retired - shadow_last_retired_;
+    reanchor = counters_.vsync_phase_reanchor - shadow_last_reanchor_;
+    absorbed = counters_.vsync_gap_absorbed - shadow_last_absorbed_;
+    refused = counters_.vsync_duplicate_refused - shadow_last_refused_;
+    shadow_last_retired_ = counters_.vsync_retired;
+    shadow_last_reanchor_ = counters_.vsync_phase_reanchor;
+    shadow_last_absorbed_ = counters_.vsync_gap_absorbed;
+    shadow_last_refused_ = counters_.vsync_duplicate_refused;
+  }
+  std::string split =
+      shadow_lattice_ns_.empty()
+          ? std::string("age split not measured")
+          : fmt::format("age split p50: issue->target {:.1f}, target->vsync {:.1f}, vsync->shown {:.1f} ms; "
+                        "quantizer offset {} vsync(s), {} pushed, {} absorbed, {} refused, {} S retired{}; "
+                        "backlog drained {} Real(s) + {} S; {} S yielded to their Real; "
+                        "{} S cut by the reserve; tripwire {} trip(s), {} S held; "
+                        "vsync snap {} of {} reanchors",
+                        median_ms(shadow_lattice_ns_), median_ms(shadow_quantizer_ns_),
+                        median_ms(shadow_display_ns_), vsync_offset_periods_, reanchor, absorbed, refused,
+                        retired, vsync_retire_ ? "" : " (retire off)",
+                        backlog_drained_real_ - shadow_last_drained_real_,
+                        backlog_drained_synthetic_ - shadow_last_drained_synthetic_,
+                        yielded_synthetic_ - shadow_last_yielded_,
+                        reserved_synthetic_ - shadow_last_reserved_,
+                        trips_ - shadow_last_trips_,
+                        trip_held_synthetic_ - shadow_last_trip_held_,
+                        shadow_snaps_ - shadow_last_snaps_,
+                        (shadow_snaps_ - shadow_last_snaps_) +
+                            (shadow_snaps_skipped_ - shadow_last_snaps_skipped_));
+  shadow_last_yielded_ = yielded_synthetic_;
+  shadow_last_reserved_ = reserved_synthetic_;
+  shadow_last_trips_ = trips_;
+  shadow_last_trip_held_ = trip_held_synthetic_;
+  shadow_last_snaps_ = shadow_snaps_;
+  shadow_last_snaps_skipped_ = shadow_snaps_skipped_;
+  shadow_last_drained_real_ = backlog_drained_real_;
+  shadow_last_drained_synthetic_ = backlog_drained_synthetic_;
+  shadow_lattice_ns_.clear();
+  shadow_quantizer_ns_.clear();
+  shadow_display_ns_.clear();
+  XELOGW("ZeroFG summary (quantizer): {}", split);
+  // Warning level on purpose: hosts route the presenter's info lines to their
+  // development logs, and this one line every 5 s is what a user's log must carry.
+  XELOGW(
+      "ZeroFG summary: refresh {:.2f} ms ({:.1f} Hz), D {:.1f} ms ({}), shown {:.1f} Real/s + {:.1f} S/s; {}; {}; "
+      "shadow reserve (D+25 ms): {} of {} S would delay B, {} would be cut; tripwire (D+35 ms): {} Reals past it",
+      ms(double(refresh_ns)), refresh_ns ? 1e9 / double(refresh_ns) : 0.0, ms(double(shadow_depth_ns_)), need,
+      double(shadow_reals_presented_) / seconds, double(shadow_synthetics_presented_) / seconds, age,
+      prediction, shadow_would_delay_, shadow_synthetics_judged_, shadow_would_cut_, shadow_would_trip_);
+  shadow_reals_presented_ = 0;
+  shadow_synthetics_presented_ = 0;
+  shadow_synthetics_judged_ = 0;
+  shadow_would_delay_ = 0;
+  shadow_would_cut_ = 0;
+  shadow_would_trip_ = 0;
+  shadow_error_unmatched_ = 0;
+  shadow_errors_ns_.clear();
 }
 
 void ZeroFGMainSurfaceEgress::MaybeLogLatencyBatch(uint64_t now_ns, bool force) {
@@ -2000,6 +2891,8 @@ void ZeroFGMainSurfaceEgress::MaybeLogLatencyBatch(uint64_t now_ns, bool force) 
       latency_batch_.real_overtaken, latency_batch_.real_timed,
       latency_batch_.synthetic_timed, timing_available_, unmatched, query_errors,
       reliable, samples_us);
+  LogSummary(now_ns - latency_window_start_ns_, counters_.refresh_cycle_now_ns,
+             sorted);
   latency_window_start_ns_ = now_ns;
   latency_last_unmatched_ = counters_.timings_unmatched;
   latency_last_query_errors_ = counters_.timing_query_errors;

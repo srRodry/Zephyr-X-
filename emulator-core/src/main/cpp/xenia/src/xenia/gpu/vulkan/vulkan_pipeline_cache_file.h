@@ -35,8 +35,11 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "xenia/base/xxhash.h"
@@ -144,35 +147,49 @@ inline LoadResult Load(const std::filesystem::path& path, const Identity& curren
     result.status = LoadStatus::kCorrupt;
     return result;
   }
-  if (file_size > max_bytes) {
+  if (file_size > max_bytes || file_size > std::numeric_limits<size_t>::max()) {
     result.status = LoadStatus::kTooLarge;
     return result;
   }
-  std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
-  FILE* file = std::fopen(path.string().c_str(), "rb");
-  const bool read_ok =
-      file && (bytes.empty() || std::fread(bytes.data(), 1, bytes.size(), file) == bytes.size());
-  if (file) std::fclose(file);
-  if (!read_ok) {
+
+  // Read the fixed prefix separately, then read the payload directly into
+  // its final allocation. Legacy files include the prefix in the payload.
+  static_assert(kEnvelopeSize == kVulkanHeaderSize);
+  uint8_t header[kEnvelopeSize];
+  if (file_size < sizeof(header)) {
     result.status = LoadStatus::kCorrupt;
     return result;
   }
-  bool legacy = true;
-  size_t payload_offset = 0;
-  if (bytes.size() >= sizeof(kMagic) && std::memcmp(bytes.data(), kMagic, sizeof(kMagic)) == 0) {
-    legacy = false;
-    if (bytes.size() < kEnvelopeSize || ReadU32(bytes.data() + 8) != kEnvelopeSize ||
-        ReadU32(bytes.data() + 12) != kFormatVersion ||
-        ReadU64(bytes.data() + 16) != bytes.size() - kEnvelopeSize ||
-        ReadU64(bytes.data() + 24) !=
-            XXH3_64bits(bytes.data() + kEnvelopeSize, bytes.size() - kEnvelopeSize)) {
-      result.status = LoadStatus::kCorrupt;
-      return result;
-    }
-    payload_offset = kEnvelopeSize;
+  const auto close_file = [](FILE* file) { std::fclose(file); };
+  const std::unique_ptr<FILE, decltype(close_file)> file(
+      std::fopen(path.string().c_str(), "rb"), close_file);
+  if (!file ||
+      std::fread(header, 1, sizeof(header), file.get()) != sizeof(header)) {
+    result.status = LoadStatus::kCorrupt;
+    return result;
   }
-  if (!ReadBlobIdentity(bytes.data() + payload_offset, bytes.size() - payload_offset,
-                        result.identity)) {
+  const bool legacy = std::memcmp(header, kMagic, sizeof(kMagic)) != 0;
+  const size_t payload_size =
+      static_cast<size_t>(file_size) - (legacy ? 0 : kEnvelopeSize);
+  if (!legacy && (ReadU32(header + 8) != kEnvelopeSize ||
+                  ReadU32(header + 12) != kFormatVersion ||
+                  ReadU64(header + 16) != payload_size ||
+                  payload_size < kVulkanHeaderSize)) {
+    result.status = LoadStatus::kCorrupt;
+    return result;
+  }
+
+  std::vector<uint8_t> bytes(payload_size);
+  const size_t prefix = legacy ? sizeof(header) : 0;
+  if (prefix) {
+    std::memcpy(bytes.data(), header, prefix);
+  }
+  const size_t remaining = payload_size - prefix;
+  if ((remaining && std::fread(bytes.data() + prefix, 1, remaining,
+                               file.get()) != remaining) ||
+      (!legacy &&
+       ReadU64(header + 24) != XXH3_64bits(bytes.data(), bytes.size())) ||
+      !ReadBlobIdentity(bytes.data(), bytes.size(), result.identity)) {
     result.status = LoadStatus::kCorrupt;
     return result;
   }
@@ -181,7 +198,7 @@ inline LoadResult Load(const std::filesystem::path& path, const Identity& curren
     result.status = LoadStatus::kOtherIdentity;
     return result;
   }
-  result.payload.assign(bytes.begin() + payload_offset, bytes.end());
+  result.payload = std::move(bytes);
   result.status = legacy ? LoadStatus::kLegacyLoaded : LoadStatus::kLoaded;
   return result;
 }

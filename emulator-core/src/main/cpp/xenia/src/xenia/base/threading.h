@@ -10,35 +10,15 @@
 #ifndef XENIA_BASE_THREADING_H_
 #define XENIA_BASE_THREADING_H_
 
-#include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <climits>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <mutex>
-#include <string>
-#include <thread>
-#include <utility>
-#include <vector>
 
 #include "xenia/base/assert.h"
-#include "xenia/base/chrono.h"
-#include "xenia/base/literals.h"
-#include "xenia/base/platform.h"
-#include "xenia/base/threading_timer_queue.h"
 
 namespace xe {
 namespace threading {
-
-using namespace xe::literals;
-
-#if XE_PLATFORM_ANDROID
-void AndroidInitialize();
-void AndroidShutdown();
-#endif
 
 // This is more like an Event with self-reset when returning from Wait()
 class Fence {
@@ -61,33 +41,6 @@ class Fence {
     // Only the signal. The low bits count threads inside Wait(), and clearing
     // those would strand one and trip Wait()'s count assert on the next Signal.
     signal_state_ &= ~SIGMASK_;
-    return true;
-  }
-
-  // Wait for the Fence to be signaled, up to timeout. Returns true (and clears
-  // the signal as Wait() does) if it was signaled, false if the timeout
-  // elapsed, leaving the state as if this waiter never came. For the pause
-  // paths, which must not hang their caller (the Android main thread) when a
-  // worker cannot reach its checkpoint. From aenu1/ax360e 55fb40b.
-  bool WaitFor(std::chrono::milliseconds timeout) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    assert_true((signal_state_ & ~SIGMASK_) < (SIGMASK_ - 1) &&
-                "Too many threads?");
-    ++signal_state_;
-    const bool signaled = cond_.wait_for(lock, timeout, [this]() {
-      return (signal_state_ & SIGMASK_) != 0;
-    });
-    if (!signaled) {
-      --signal_state_;
-      return false;
-    }
-    assert_true((signal_state_ & ~SIGMASK_) > 0);  // wait_count > 0
-    if (signal_state_ == (1 | SIGMASK_)) {
-      // Last one out turn off the lights.
-      signal_state_ = 0;
-    } else {
-      --signal_state_;
-    }
     return true;
   }
 
@@ -115,6 +68,59 @@ class Fence {
     }
   }
 
+  // Waits up to |timeout| for the Fence to be signaled.
+  // Returns true if the signal was observed (consuming it when this is the
+  // last waiter, identically to Wait()), or false on timeout after safely
+  // decrementing the waiter count so subsequent Signal()/Wait()/WaitFor()
+  // calls never deadlock or trip waiter-count invariants.
+  bool WaitFor(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    assert_true((signal_state_ & ~SIGMASK_) < (SIGMASK_ - 1) &&
+                "Too many threads?");
+
+    ++signal_state_;
+    if (!(signal_state_ & SIGMASK_)) {
+      if (timeout == std::chrono::milliseconds::max()) {
+        cond_.wait(lock, [this]() { return (signal_state_ & SIGMASK_) != 0; });
+      } else if (timeout > std::chrono::milliseconds::zero()) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto max_delta =
+            now.time_since_epoch() >= std::chrono::steady_clock::duration::zero()
+                ? (std::chrono::steady_clock::time_point::max() - now)
+                : std::chrono::steady_clock::duration::max();
+        const auto max_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(max_delta);
+        if (timeout >= max_ms) {
+          cond_.wait(lock,
+                     [this]() { return (signal_state_ & SIGMASK_) != 0; });
+        } else {
+          cond_.wait_until(lock, now + timeout, [this]() {
+            return (signal_state_ & SIGMASK_) != 0;
+          });
+        }
+      }
+    }
+
+    auto signal_state = signal_state_;
+    assert_true((signal_state & ~SIGMASK_) > 0);  // wait_count > 0
+    if (!(signal_state & SIGMASK_)) {
+      // Timed out without observing a signal: release our waiter slot while
+      // leaving any other concurrent waiters intact.
+      signal_state_ = signal_state - 1;
+      return false;
+    }
+
+    if (signal_state == (1 | SIGMASK_)) {  // wait_count == 1
+      // Last one out turn off the lights
+      signal_state_ = 0;
+    } else {
+      // Another thread is still waiting, set the new count and keep the
+      // signal.
+      signal_state_ = signal_state - 1;
+    }
+    return true;
+  }
+
  private:
   using state_t_ = uint_fast32_t;
   static constexpr state_t_ SIGMASK_ = state_t_(1)
@@ -126,6 +132,36 @@ class Fence {
   // waiting threads. Protected by mutex_.
   state_t_ signal_state_;
 };
+
+}  // namespace threading
+}  // namespace xe
+
+#if !defined(XENIA_BASE_THREADING_PURE_FENCE_ONLY)
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "xenia/base/chrono.h"
+#include "xenia/base/literals.h"
+#include "xenia/base/platform.h"
+#include "xenia/base/threading_timer_queue.h"
+
+namespace xe {
+namespace threading {
+
+using namespace xe::literals;
+
+#if XE_PLATFORM_ANDROID
+void AndroidInitialize();
+void AndroidShutdown();
+#endif
 
 // Returns the total number of logical processors in the host system.
 uint32_t logical_processor_count();
@@ -596,5 +632,7 @@ class Fiber {
 
 }  // namespace threading
 }  // namespace xe
+
+#endif  // !defined(XENIA_BASE_THREADING_PURE_FENCE_ONLY)
 
 #endif  // XENIA_BASE_THREADING_H_

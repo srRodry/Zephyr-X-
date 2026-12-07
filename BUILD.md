@@ -10,7 +10,7 @@ The Gradle build produces two modules:
   `libhardware_ProcessorInfo.so`) plus the JNI-bound Java classes. Built once,
   consumed transitively.
 - `:app` — the Kotlin/Jetpack-Compose frontend (`applicationId
-  xendroid.compose`, with `.debug` appended for debug builds).
+  com.pixelcode.zephyr.xplus`, with `.debug` appended for debug builds).
 
 ## Toolchain
 

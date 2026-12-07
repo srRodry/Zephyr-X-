@@ -1109,6 +1109,13 @@ struct PERMUTE_V128
                I<OPCODE_PERMUTE, V128Op, V128Op, V128Op, V128Op>> {
   static void EmitByInt8(A64Emitter& e, const EmitArgType& i) {
     int d = i.dest.reg().getIdx();
+    // Identical tables make the table-select bit immaterial to TBL.
+    const bool same_table =
+        (!i.src2.is_constant && !i.src3.is_constant &&
+         i.src2.reg().getIdx() == i.src3.reg().getIdx()) ||
+        (i.src2.is_constant && i.src3.is_constant &&
+         i.src2.constant() == i.src3.constant());
+    const uint8_t control_mask = same_table ? 0x0F : 0x1F;
     // rev32 of the tables replaces XORing the control with 3.
     int zip_form = 0;  // 1: vmrghb, 2: vmrglb
     if (i.src1.is_constant) {
@@ -1136,9 +1143,14 @@ struct PERMUTE_V128
         e.rev64(VReg(d).s4, VReg(d).s4);
         return;
       }
+      if (same_table) {
+        for (auto& index : ctrl.u8) {
+          index &= control_mask;
+        }
+      }
       LoadV128Const(e, 2, ctrl);
     } else {
-      e.movi(VReg(2).b16, 0x1F);
+      e.movi(VReg(2).b16, control_mask);
       e.and_(VReg(2).b16, VReg(i.src1.reg().getIdx()).b16, VReg(2).b16);
     }
     // Table register `idx` = the source with the bytes of each word reversed.
@@ -1155,9 +1167,10 @@ struct PERMUTE_V128
       }
     };
     load_table(i.src2, 0);
-    load_table(i.src3, 1);
-    // TBL with 2-register table {v0, v1}.
-    e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(2).b16);
+    if (!same_table) {
+      load_table(i.src3, 1);
+    }
+    e.tbl(VReg(d).b16, VReg(0).b16, same_table ? 1 : 2, VReg(2).b16);
   }
 
   static void EmitByInt16(A64Emitter& e, const EmitArgType& i) {
@@ -1408,11 +1421,14 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
-    // Clamp to [PackSHORT_Min, PackSHORT_Max].
+    // Clamp to [PackSHORT_Min, PackSHORT_Max]. FMAX and FMIN keep a NaN, which
+    // FMAXNM then replaces with 0x403F8000 so it packs as 0x8000.
     LoadV128Const(e, 0, vec128i(0x403F8001u));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
     LoadV128Const(e, 0, vec128i(0x40407FFFu));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL: extract low 2 bytes from lanes 0,1 -> pack into lane 3.
     // TBL ctrl for PACK_SHORT_2: bytes 12-15={0x04,0x05,0x00,0x01}, rest=0xFF
     vec128_t ctrl;
@@ -1425,10 +1441,13 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
+    // A NaN packs as 0x8000, as in EmitSHORT_2.
     LoadV128Const(e, 0, vec128i(0x403F8001u));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
     LoadV128Const(e, 0, vec128i(0x40407FFFu));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL ctrl for PACK_SHORT_4: bytes 8-11={0x04,0x05,0x00,0x01},
     // 12-15={0x0C,0x0D,0x08,0x09}
     vec128_t ctrl;
@@ -1532,17 +1551,23 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp to valid range: fmaxnm(src, min) then fminnm(result, max).
-    // fmaxnm clamps NaN to min (NaN packs as the minimum value).
+    // Clamp to valid range: fmax(src, min) then fmin(result, max).
+    // FMAX and FMIN propagate NaNs; trailing fmaxnm replaces NaN with the
+    // field minimum (0x200 for XYZ, 0 for W) without affecting finite values.
     // XYZ min=0x403FFE01 (-511), max=0x404001FF (+511)
     // W   min=0x40400000 (0),    max=0x40400003 (+3)
     LoadV128Const(e, 0, V128FromU64(0x403FFE01403FFE01ull,
                                     0x40400000403FFE01ull));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
     LoadV128Const(e, 0, V128FromU64(0x404001FF404001FFull,
                                     0x40400003404001FFull));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x200, and 0 in W.
+    LoadV128Const(e, 0, V128FromU64(0x403FFE00403FFE00ull,
+                                    0x40400000403FFE00ull));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Mask to extract encoded integer bits: {0x3FF, 0x3FF, 0x3FF, 0x3}
     LoadV128Const(e, 0, V128FromU64(0x000003FF000003FFull,
@@ -1567,16 +1592,23 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp: fmaxnm(src, min) then fminnm(result, max).
+    // Clamp: fmax(src, min) then fmin(result, max).
+    // FMAX and FMIN propagate NaNs; trailing fmaxnm replaces NaN with the
+    // field minimum (0x80000 for XYZ, 0 for W) without affecting finite values.
     // XYZ min=0x40400000+(-524287)=0x40380001, max=0x40400000+524287=0x4047FFFF
     // W   min=0x40400000+0=0x40400000, max=0x40400000+15=0x4040000F
     LoadV128Const(e, 0, V128FromU64(0x4038000140380001ull,
                                     0x4040000040380001ull));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
     LoadV128Const(e, 0, V128FromU64(0x4047FFFF4047FFFFull,
                                     0x4040000F4047FFFFull));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x80000, and 0 in W.
+    LoadV128Const(e, 0, V128FromU64(0x4038000040380000ull,
+                                    0x4040000040380000ull));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Extract clamped values to GPRs: mask low bits from magic float encoding.
     // XYZ: & 0xFFFFF (20 bits), W: & 0xF (4 bits)
@@ -2037,7 +2069,8 @@ struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
     // Inline LVL using TBL.  The bswap-within-lanes base pattern plus the
     // address offset gives a TBL control vector.  Indices >= 16 naturally
     // produce zero from TBL, which is the correct LVL behaviour.
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    // LVL/LVR/STVL/STVR are X-form vector accesses; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
     int d = i.dest.reg().getIdx();
 
     // x0 = host address
@@ -2068,7 +2101,8 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
     // Indices 0-15 read zeros (from v0), 16-31 read mem (from v1).
     // base + offset produces indices > 15 exactly where LVR should output
     // the memory bytes, and <= 15 where it should output zero.
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    // LVL/LVR/STVL/STVR are X-form vector accesses; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
     int d = i.dest.reg().getIdx();
     // Unqualified Label here is hir::Label.
     Xbyak_aarch64::Label endpoint;
@@ -2163,19 +2197,29 @@ struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
     // the head of the byte-swapped source. That is 16 - offset bytes ending at
     // the block boundary, so it is one contiguous copy.
     int s = SrcVReg(e, i.src2, 0);
-
-    // Stash rev32(src) so its bytes can be addressed individually.
     e.rev32(VReg(0).b16, VReg(s).b16);
+
+    // STVL is an X-form vector access; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
+    e.add(e.x0, e.GetMembaseReg(), addr);
+
+    auto& unaligned = e.NewCachedLabel();
+    auto& done = e.NewCachedLabel();
+    e.tst(e.x0, 0xF);
+    e.b(Xbyak_aarch64::NE, unaligned);
+    e.str(QReg(0), ptr(e.x0));
+    e.b(done);
+
+    e.L(unaligned);
+    // Stash rev32(src) so its bytes can be addressed individually.
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.mov(e.w1, 16);
     e.sub(e.w2, e.w1, e.w2);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH));
     EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
@@ -2188,19 +2232,24 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
     // Store bytes 0..offset-1 of the block from the tail of the byte-swapped
     // source, again contiguous. offset == 0 stores nothing, which matters:
     // memcpy tails use stvrx on an address that can sit one past a valid page.
-    int s = SrcVReg(e, i.src2, 0);
+    // STVR is an X-form vector access; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
+    e.add(e.x0, e.GetMembaseReg(), addr);
 
+    auto& done = e.NewCachedLabel();
+    e.tst(e.x0, 0xF);
+    e.b(Xbyak_aarch64::EQ, done);
+
+    int s = SrcVReg(e, i.src2, 0);
     e.rev32(VReg(0).b16, VReg(s).b16);
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.and_(e.x0, e.x0, ~0xFull);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH) + 16);
     e.sub(e.x1, e.x1, e.x2);
     EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVR, STVR_V128);

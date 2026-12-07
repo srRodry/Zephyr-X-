@@ -86,6 +86,20 @@ android {
                 if (project.hasProperty('xendroidReleaseDebuggable')) {
                     arguments '-DCMAKE_BUILD_TYPE=Release'
                 }
+                // Optional Release PGO forwarding (default OFF -> zero extra args).
+                def pgoMode = (project.findProperty('xendroidPgoMode') ?: System.getenv('XENDROID_PGO_MODE'))?.toString()?.trim()
+                if (pgoMode) {
+                    arguments "-DXENDROID_PGO_MODE=${pgoMode}"
+                }
+                def pgoProfile = (project.findProperty('xendroidPgoProfile') ?: System.getenv('XENDROID_PGO_PROFILE'))?.toString()?.trim()
+                if (pgoProfile) {
+                    arguments "-DXENDROID_PGO_PROFILE=${pgoProfile}"
+                }
+                // Optional ARM64 ISA target forwarding (default armv8-a -> zero extra args).
+                def arm64March = (project.findProperty('xendroidArm64March') ?: System.getenv('XENDROID_ARM64_MARCH'))?.toString()?.trim()
+                if (arm64March) {
+                    arguments "-DXENDROID_ARM64_MARCH=${arm64March}"
+                }
             }
         }
     }

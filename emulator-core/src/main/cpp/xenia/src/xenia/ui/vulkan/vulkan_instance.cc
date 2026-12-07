@@ -24,6 +24,8 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/game_quirks.h"
+#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 
 #if XE_PLATFORM_LINUX
@@ -44,17 +46,16 @@ namespace {
 
 bool HasKgslDevice() { return access("/dev/kgsl-3d0", F_OK) == 0; }
 
-// Adreno generation (6 for a6xx), 0 when the KGSL model node is unreadable.
+// Adreno generation (6 for a6xx, 7 for a7xx, 8 for a8xx), 0 when unavailable.
+// Uses sysfs gpu_model when readable and falls back to /dev/kgsl-3d0 ioctls
+// (Android 15+ SELinux) and recorded Vulkan device properties.
 int AdrenoGeneration() {
-  char gpu_model[64] = {};
-  if (FILE* f = fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
-    if (!fgets(gpu_model, sizeof(gpu_model), f)) {
-      gpu_model[0] = '\0';
-    }
-    fclose(f);
-  }
-  const char* model_digits = strpbrk(gpu_model, "0123456789");
-  return model_digits ? atoi(model_digits) / 100 : 0;
+  const char* source = "none";
+  const int model = xe::game_quirks::DetectAndroidAdrenoModel(&source);
+  const int gen = xe::game_quirks::AdrenoGenerationFromModel(model);
+  XELOGI("VulkanInstance: Adreno probe model={} gen={} (source={})", model, gen,
+         source);
+  return gen;
 }
 
 std::string SystemProperty(const char* name) {
@@ -155,6 +156,27 @@ DEFINE_string(turnip_perf_sampler_file, "",
               "Report path for turnip_perf_sampler. Empty writes to the app's "
               "files directory as tu_perf.log.",
               "Vulkan");
+
+DEFINE_bool(
+    vulkan_turnip_swapchain_ubwc, false,
+    "Opt-in (KGSL + custom Turnip only): export TU_SWAPCHAIN_UBWC=1 before "
+    "loading the custom Turnip driver. Boot property override: "
+    "debug.xendroid.turnip_swapchain_ubwc ('0'|'1').",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_turnip_cached_coherent, false,
+    "Opt-in (KGSL + custom Turnip only): append "
+    "tu_override_uncached_as_cache_coherent=1 to FD_DEV_FEATURES (preserving "
+    "enable_tp_ubwc_flag_hint=1). Boot property override: "
+    "debug.xendroid.turnip_cached_coherent ('0'|'1').",
+    "Vulkan");
+DEFINE_string(
+    vulkan_turnip_autotune_algo, "",
+    "Opt-in diagnostic (KGSL + custom Turnip only): export TU_AUTOTUNE_ALGO "
+    "(whitelisted: 'gmem', 'sysmem', 'auto'; empty leaves unset). Boot "
+    "property override: debug.xendroid.turnip_autotune_algo. Does not change "
+    "turnip_debug='sysmem' default.",
+    "Vulkan");
 #endif
 
 DEFINE_bool(
@@ -175,6 +197,12 @@ DEFINE_bool(
     "Patch older stock Qualcomm Adreno 6xx Vulkan drivers (512.<514) via "
     "libadrenotools bcenabler to expose hardware BCn texture decompression "
     "that the hardware supports in silicon.",
+    "Vulkan");
+
+DEFINE_bool(
+    gpu_headless, false,
+    "Disable host window presentation and prefer headless Vulkan / "
+    "VK_EXT_headless_surface for CI and automated smoke testing.",
     "Vulkan");
 
 namespace xe {
@@ -268,6 +296,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
       setenv("TU_DEBUG", tu_debug.c_str(), 1);
       XELOGI("Set TU_DEBUG={} for the Turnip Vulkan driver", tu_debug);
     }
+    std::string custom_lib_path = cvars::vulkan_lib_path;
+    const bool has_kgsl = HasKgslDevice();
+    bool custom_lib_exists =
+        !custom_lib_path.empty() && std::filesystem::exists(custom_lib_path);
+
     // One UI and HyperOS/MIUI: their framebuffer stack needs the UBWC flag hint for
     // Turnip to sample rendered images correctly.
     // Probed unconditionally: the log has to show what the device reported even when the
@@ -276,6 +309,58 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
     std::string fd_features = cvars::fd_dev_features;
     if (fd_features.empty() && needs_ubwc_flag_hint) {
       fd_features = "enable_tp_ubwc_flag_hint=1";
+    }
+    // Opt-in armsx2-turnip env vars: strictly gated on KGSL + custom driver.
+    if (has_kgsl && custom_lib_exists) {
+      bool turnip_swapchain_ubwc = cvars::vulkan_turnip_swapchain_ubwc;
+      {
+        std::string prop = SystemProperty("debug.xendroid.turnip_swapchain_ubwc");
+        if (!prop.empty()) {
+          xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop.c_str(),
+                                                     turnip_swapchain_ubwc);
+        }
+      }
+      if (turnip_swapchain_ubwc) {
+        setenv("TU_SWAPCHAIN_UBWC", "1", 0);
+        XELOGI("Set TU_SWAPCHAIN_UBWC=1 for custom Turnip driver (KGSL opt-in)");
+      }
+
+      bool turnip_cached_coherent = cvars::vulkan_turnip_cached_coherent;
+      {
+        std::string prop = SystemProperty("debug.xendroid.turnip_cached_coherent");
+        if (!prop.empty()) {
+          xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop.c_str(),
+                                                     turnip_cached_coherent);
+        }
+      }
+      if (turnip_cached_coherent) {
+        fd_features = xe::gpu::vulkan::AppendFdDevFeature(
+            fd_features, "tu_override_uncached_as_cache_coherent=1");
+        XELOGI(
+            "Enabled tu_override_uncached_as_cache_coherent=1 in "
+            "FD_DEV_FEATURES for custom Turnip driver (KGSL opt-in)");
+      }
+
+      std::string autotune_algo = cvars::vulkan_turnip_autotune_algo;
+      {
+        std::string prop = SystemProperty("debug.xendroid.turnip_autotune_algo");
+        if (!prop.empty()) {
+          autotune_algo = prop;
+        }
+      }
+      if (!autotune_algo.empty()) {
+        if (xe::gpu::vulkan::IsValidTurnipAutotuneAlgo(autotune_algo.c_str())) {
+          setenv("TU_AUTOTUNE_ALGO", autotune_algo.c_str(), 0);
+          XELOGI(
+              "Set TU_AUTOTUNE_ALGO={} for custom Turnip driver (KGSL opt-in)",
+              autotune_algo);
+        } else {
+          XELOGW(
+              "Ignoring unsupported vulkan_turnip_autotune_algo='{}' "
+              "(allowed: gmem, sysmem, auto)",
+              autotune_algo);
+        }
+      }
     }
     if (!fd_features.empty() && fd_features != "none") {
       setenv("FD_DEV_FEATURES", fd_features.c_str(), 1);
@@ -304,10 +389,6 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
              cvars::turnip_perf_sampler,
              cvars::turnip_perf_sampler_period_ms);
     }
-    std::string custom_lib_path = cvars::vulkan_lib_path;
-    const bool has_kgsl = HasKgslDevice();
-    bool custom_lib_exists =
-        !custom_lib_path.empty() && std::filesystem::exists(custom_lib_path);
     if (custom_lib_exists) {
       std::string hook_dir = g_native_lib_dir + '/';
       const size_t slash_pos = custom_lib_path.find_last_of('/');
@@ -445,6 +526,15 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   requested_extensions.emplace(
       "VK_KHR_portability_enumeration",
       &vulkan_instance->extensions_.ext_KHR_portability_enumeration);
+  if (cvars::gpu_headless) {
+#ifdef VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
+    requested_extensions.emplace(
+        "VK_KHR_surface", &vulkan_instance->extensions_.ext_KHR_surface);
+    requested_extensions.emplace(
+        VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME,
+        &vulkan_instance->extensions_.ext_EXT_headless_surface);
+#endif
+  }
   if (with_surface) {
     // #1.
     requested_extensions.emplace("VK_KHR_surface",
@@ -805,6 +895,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   if (vulkan_instance->extensions_.ext_EXT_debug_utils) {
 #include "xenia/ui/vulkan/functions/instance_ext_debug_utils.inc"
   }
+#ifdef VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
+  if (vulkan_instance->extensions_.ext_EXT_headless_surface) {
+    XE_UI_VULKAN_FUNCTION(vkCreateHeadlessSurfaceEXT)
+  }
+#endif
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 
 #undef XE_UI_VULKAN_FUNCTION
@@ -816,8 +911,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
 
   // Check whether a surface can be created.
 
-  if (with_surface && !VulkanPresenter::GetSurfaceTypesSupportedByInstance(
-                          vulkan_instance->extensions_)) {
+  if (with_surface &&
+      !VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+          vulkan_instance->extensions_) &&
+      !(cvars::gpu_headless &&
+        vulkan_instance->extensions_.ext_EXT_headless_surface)) {
     XELOGE("The Vulkan instance doesn't support surface types used by Xenia");
     return nullptr;
   }
@@ -933,6 +1031,25 @@ void VulkanInstance::EnumeratePhysicalDevices(
         get_physical_devices_result == VK_SUCCESS ? physical_device_count : 0);
     return;
   }
+}
+
+bool VulkanInstance::CreateHeadlessSurface(VkSurfaceKHR* out_surface) const {
+  if (!out_surface) {
+    return false;
+  }
+  *out_surface = VK_NULL_HANDLE;
+#ifdef VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
+  if (!extensions_.ext_EXT_headless_surface ||
+      !functions_.vkCreateHeadlessSurfaceEXT) {
+    return false;
+  }
+  VkHeadlessSurfaceCreateInfoEXT info = {};
+  info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+  return functions_.vkCreateHeadlessSurfaceEXT(instance_, &info, nullptr,
+                                                out_surface) == VK_SUCCESS;
+#else
+  return false;
+#endif
 }
 
 VkBool32 VulkanInstance::DebugUtilsMessengerCallback(

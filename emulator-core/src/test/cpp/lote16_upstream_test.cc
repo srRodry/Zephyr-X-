@@ -198,20 +198,21 @@ void test_a64_lse_source_guard(const char* a64_dir_path) {
       if (!std::regex_search(lines[i], lse_match, lse_call)) continue;
       ++lse_sites;
       // LDAPR is ARMv8.3 RCPC, gated on its own runtime flag (HWCAP_LRCPC).
-      const char* guard_flag = lse_match[1].str().rfind("ldapr", 0) == 0
-                                   ? "kA64EmitRCPC"
-                                   : "kA64EmitLSE";
+      const bool is_lrcpc = lse_match[1].str().rfind("ldapr", 0) == 0;
+      const char* guard_flag = is_lrcpc ? "kA64EmitRCPC" : "kA64EmitLSE";
       bool guarded = false;
       const size_t lookback = (i > 48) ? (i - 48) : 0;
       bool has_guard = false;
       int guard_depth = 0;
       int depth = 0;
       for (size_t j = lookback; j <= i; ++j) {
+        const bool has_arch_flag =
+            lines[j].find(guard_flag) != std::string::npos ||
+            (is_lrcpc &&
+             lines[j].find("kA64EmitLRCPC") != std::string::npos);
         const bool is_guard =
-            (lines[j].find("if (") != std::string::npos &&
-             (lines[j].find(guard_flag) != std::string::npos ||
-              lines[j].find("if (lse)") != std::string::npos)) ||
-            lines[j].find(guard_flag) != std::string::npos;
+            has_arch_flag ||
+            (!is_lrcpc && lines[j].find("if (lse)") != std::string::npos);
         if (is_guard && !has_guard) {
           has_guard = true;
           guard_depth = depth;

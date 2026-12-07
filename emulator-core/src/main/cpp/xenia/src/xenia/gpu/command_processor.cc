@@ -9,14 +9,19 @@
 
 #include "xenia/gpu/command_processor.h"
 
+#include "../../../../xe_live_bench_logic.h"
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 #endif
@@ -26,28 +31,41 @@
 DECLARE_int32(spin_park_mode);
 DECLARE_uint32(guest_yield_sleep_us);
 DECLARE_int32(apu_queue_target);
+DECLARE_bool(kernel_delay0_backoff);
+#if defined(__ANDROID__)
+DECLARE_bool(vulkan_late_swap_present);
+#endif
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/frame_stats.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/threading.h"
+#include "xenia/ui/vulkan/vulkan_present_timing.h"
 #include "xenia/config.h"
 #include "xenia/cpu/backend/backend.h"
 #include "xenia/cpu/backend/code_cache.h"
+#include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/sampler_info.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/xenos_zpd_report.h"
+#include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+
+namespace {
+std::atomic<uint64_t> cpu_hint_last_swap_ns_{0};
+}  // namespace
 
 #if !defined(NDEBUG)
 
@@ -124,6 +142,14 @@ DEFINE_bool(
     "interval minus its waits for ring writes and WAIT_REG_MEM) against the "
     "average frame interval as the target, so the platform can raise the "
     "thread's clock when a frame runs late. Takes effect at startup.",
+    "GPU");
+
+DEFINE_int32(
+    gpu_commands_thread_nice, -12,
+    "Android: POSIX nice value for the GPU Commands thread in [-20, 19]. "
+    "Default -12 breaks the prio=110 tie with Guest CPU 2 on the Prime core; "
+    "set to 0 (or debug.xendroid.gpu_thread_nice=0) to leave the thread "
+    "priority unchanged.",
     "GPU");
 
 DEFINE_bool(
@@ -227,6 +253,22 @@ DEFINE_bool(
     "GPU");
 
 DEFINE_bool(
+    memexport_await_pixel_exports, true,
+    "Wait for the GPU to finish pixel-shader memory exports before signalling "
+    "guest fences, interrupts, or coherency requests (has207/xenia-edge "
+    "a7c39fa7d9). Pixel-shader exports are frequently consumed by the CPU, "
+    "whereas vertex-shader exports are usually GPU-to-GPU.",
+    "GPU");
+
+DEFINE_bool(
+    memexport_await_vertex_exports, false,
+    "Wait for the GPU to finish vertex-shader memory exports before signalling "
+    "guest fences, interrupts, or coherency requests (has207/xenia-edge "
+    "a7c39fa7d9). Off by default to avoid stalling the CPU on GPU-consumed "
+    "vertex memexports while still tracking written pages for GPU routing.",
+    "GPU");
+
+DEFINE_bool(
     precise_interpolation, true,
     "Manually interpolate pixel shader inputs with barycentric coordinates to "
     "exactly match the guest and avoid hardware interpolation precision "
@@ -238,8 +280,81 @@ DEFINE_bool(
     "Vulkan, SV_Barycentrics on Direct3D 12).",
     "GPU");
 
+DEFINE_bool(
+    vulkan_pm4_noop_reg_filter_4wide, false,
+    "Filter no-op (new == old) GPU register writes 4-wide using AArch64 NEON "
+    "or scalar 4-wide comparison before dirtying downstream state trackers, "
+    "preserving all changed stores in RegisterFile and all mandatory "
+    "side-effect registers (SCRATCH_REG0..7, COHER_STATUS_HOST, DC_LUT_*). "
+    "Read per write (debug.xendroid.pm4_noop_reg_filter on Android).",
+    "GPU");
+
+DEFINE_bool(
+    pm4_indirect_buffer_cache, false,
+    "Cache pre-decoded host-endian PM4_INDIRECT_BUFFER command streams "
+    "validated by lock-free atomic-epoch physical memory write-watches with "
+    "2-hit hysteresis and 64-frame invalidation cooldown. Read per IB "
+    "(debug.xendroid.pm4_ib_cache on Android).",
+    "GPU");
+
 namespace xe {
 namespace gpu {
+
+static_assert(pm4_noop::kRegScratchReg0 == XE_GPU_REG_SCRATCH_REG0);
+static_assert(pm4_noop::kRegScratchReg7 == XE_GPU_REG_SCRATCH_REG7);
+static_assert(pm4_noop::kRegCoherStatusHost == XE_GPU_REG_COHER_STATUS_HOST);
+static_assert(pm4_noop::kRegDcLutRwIndex == XE_GPU_REG_DC_LUT_RW_INDEX);
+static_assert(pm4_noop::kRegDcLutSeqColor == XE_GPU_REG_DC_LUT_SEQ_COLOR);
+static_assert(pm4_noop::kRegDcLutPwlData == XE_GPU_REG_DC_LUT_PWL_DATA);
+static_assert(pm4_noop::kRegDcLut30Color == XE_GPU_REG_DC_LUT_30_COLOR);
+static_assert(pm4_noop::kRegVgtMaxVtxIndx == XE_GPU_REG_VGT_MAX_VTX_INDX);
+static_assert(pm4_noop::kRegVgtMinVtxIndx == XE_GPU_REG_VGT_MIN_VTX_INDX);
+static_assert(pm4_noop::kRegVgtIndxOffset == XE_GPU_REG_VGT_INDX_OFFSET);
+static_assert(pm4_noop::kRegVgtDmaSize == XE_GPU_REG_VGT_DMA_SIZE);
+static_assert(pm4_noop::kRegPaClClipCntl == XE_GPU_REG_PA_CL_CLIP_CNTL);
+static_assert(pm4_noop::kRegVgtHosMaxTessLevel ==
+              XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL);
+static_assert(pm4_noop::kRegVgtHosMinTessLevel ==
+              XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL);
+static_assert(pm4_noop::kRegPaClUcp0X == XE_GPU_REG_PA_CL_UCP_0_X);
+static_assert(pm4_noop::kRegPaClUcp5W == XE_GPU_REG_PA_CL_UCP_5_W);
+
+static_assert(pm4_ib::opcode::kNop == xenos::PM4_NOP);
+static_assert(pm4_ib::opcode::kRegRmw == xenos::PM4_REG_RMW);
+static_assert(pm4_ib::opcode::kDrawIndx == xenos::PM4_DRAW_INDX);
+static_assert(pm4_ib::opcode::kVizQuery == xenos::PM4_VIZ_QUERY);
+static_assert(pm4_ib::opcode::kWaitForIdle == xenos::PM4_WAIT_FOR_IDLE);
+static_assert(pm4_ib::opcode::kImLoad == xenos::PM4_IM_LOAD);
+static_assert(pm4_ib::opcode::kImLoadImmediate == xenos::PM4_IM_LOAD_IMMEDIATE);
+static_assert(pm4_ib::opcode::kSetConstant == xenos::PM4_SET_CONSTANT);
+static_assert(pm4_ib::opcode::kLoadAluConstant == xenos::PM4_LOAD_ALU_CONSTANT);
+static_assert(pm4_ib::opcode::kDrawIndx2 == xenos::PM4_DRAW_INDX_2);
+static_assert(pm4_ib::opcode::kIndirectBufferPfd ==
+              xenos::PM4_INDIRECT_BUFFER_PFD);
+static_assert(pm4_ib::opcode::kInvalidateState == xenos::PM4_INVALIDATE_STATE);
+static_assert(pm4_ib::opcode::kWaitRegMem == xenos::PM4_WAIT_REG_MEM);
+static_assert(pm4_ib::opcode::kMemWrite == xenos::PM4_MEM_WRITE);
+static_assert(pm4_ib::opcode::kRegToMem == xenos::PM4_REG_TO_MEM);
+static_assert(pm4_ib::opcode::kIndirectBuffer == xenos::PM4_INDIRECT_BUFFER);
+static_assert(pm4_ib::opcode::kCondWrite == xenos::PM4_COND_WRITE);
+static_assert(pm4_ib::opcode::kEventWrite == xenos::PM4_EVENT_WRITE);
+static_assert(pm4_ib::opcode::kMeInit == xenos::PM4_ME_INIT);
+static_assert(pm4_ib::opcode::kSetBinMask == xenos::PM4_SET_BIN_MASK);
+static_assert(pm4_ib::opcode::kSetBinSelect == xenos::PM4_SET_BIN_SELECT);
+static_assert(pm4_ib::opcode::kInterrupt == xenos::PM4_INTERRUPT);
+static_assert(pm4_ib::opcode::kSetConstant2 == xenos::PM4_SET_CONSTANT2);
+static_assert(pm4_ib::opcode::kSetShaderConstants ==
+              xenos::PM4_SET_SHADER_CONSTANTS);
+static_assert(pm4_ib::opcode::kEventWriteShd == xenos::PM4_EVENT_WRITE_SHD);
+static_assert(pm4_ib::opcode::kEventWriteCfl == xenos::PM4_EVENT_WRITE_CFL);
+static_assert(pm4_ib::opcode::kEventWriteExt == xenos::PM4_EVENT_WRITE_EXT);
+static_assert(pm4_ib::opcode::kEventWriteZpd == xenos::PM4_EVENT_WRITE_ZPD);
+static_assert(pm4_ib::opcode::kContextUpdate == xenos::PM4_CONTEXT_UPDATE);
+static_assert(pm4_ib::opcode::kSetBinMaskLo == xenos::PM4_SET_BIN_MASK_LO);
+static_assert(pm4_ib::opcode::kSetBinMaskHi == xenos::PM4_SET_BIN_MASK_HI);
+static_assert(pm4_ib::opcode::kSetBinSelectLo == xenos::PM4_SET_BIN_SELECT_LO);
+static_assert(pm4_ib::opcode::kSetBinSelectHi == xenos::PM4_SET_BIN_SELECT_HI);
+static_assert(pm4_ib::opcode::kXeSwap == xenos::PM4_XE_SWAP);
 
 // This should be written completely differently with support for different
 // types.
@@ -251,6 +366,12 @@ void SaveGPUSetting(GPUSetting setting, uint64_t value) {
     case GPUSetting::MemexportAwaitFences:
       OVERRIDE_bool(memexport_await_fences, static_cast<bool>(value));
       break;
+    case GPUSetting::MemexportAwaitPixelExports:
+      OVERRIDE_bool(memexport_await_pixel_exports, static_cast<bool>(value));
+      break;
+    case GPUSetting::MemexportAwaitVertexExports:
+      OVERRIDE_bool(memexport_await_vertex_exports, static_cast<bool>(value));
+      break;
   }
 }
 
@@ -260,9 +381,19 @@ bool GetGPUSetting(GPUSetting setting) {
       return cvars::clear_memory_page_state;
     case GPUSetting::MemexportAwaitFences:
       return cvars::memexport_await_fences;
+    case GPUSetting::MemexportAwaitPixelExports:
+      return cvars::memexport_await_pixel_exports;
+    case GPUSetting::MemexportAwaitVertexExports:
+      return cvars::memexport_await_vertex_exports;
     default:
       return false;
   }
+}
+
+bool IsMemexportAwaited(bool used_vertex, bool used_pixel) {
+  return wave7_spirv::IsMemexportStageAwaited(
+      used_vertex, used_pixel, cvars::memexport_await_pixel_exports,
+      cvars::memexport_await_vertex_exports);
 }
 
 // Both mode getters are called on the GPU command processor's per-packet/
@@ -374,7 +505,8 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       worker_ready_event_(xe::threading::Event::CreateManualResetEvent(false)),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       pause_resume_event_(xe::threading::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      pm4_ib_cache_(&shared_page_watch_refcount_) {
   assert_not_null(worker_ready_event_);
   assert_not_null(write_ptr_index_event_);
   assert_not_null(pause_resume_event_);
@@ -431,6 +563,7 @@ void CommandProcessor::Shutdown() {
   EndTracing();
 
   worker_running_ = false;
+  ClearMarkPauseYield();
   write_ptr_index_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
@@ -439,6 +572,13 @@ void CommandProcessor::Shutdown() {
     memory_->UnregisterPhysicalMemoryInvalidationCallback(
         wrm_writer_callback_handle_);
     wrm_writer_callback_handle_ = nullptr;
+  }
+
+  ShutdownPm4IbCache();
+
+  cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    kernel_state_->guest_scheduler()->TickAdpfHint(false, 0);
   }
 }
 
@@ -538,9 +678,9 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
   }
 }
 
-void CommandProcessor::ClearCaches() {}
+void CommandProcessor::ClearCaches() { InvalidatePm4IbCache(); }
 
-void CommandProcessor::InvalidateGpuMemory() {}
+void CommandProcessor::InvalidateGpuMemory() { InvalidatePm4IbCache(); }
 
 void CommandProcessor::ClearReadbackBuffers() {}
 
@@ -723,6 +863,20 @@ uint64_t CommandProcessor::FrameWaitBegin() {
 
 void CommandProcessor::FrameHintEndFrame() {
 #if defined(__ANDROID__)
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    if (__atomic_load_n(&cvars::adpf_cpu_performance_hint,
+                        __ATOMIC_RELAXED)) {
+      const uint64_t cpu_now = FrameStatsNow();
+      const uint64_t prev =
+          cpu_hint_last_swap_ns_.exchange(cpu_now, std::memory_order_relaxed);
+      const uint64_t cpu_interval =
+          (prev && cpu_now > prev) ? (cpu_now - prev) : 0;
+      kernel_state_->guest_scheduler()->TickAdpfHint(true, cpu_interval);
+    } else {
+      cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
+      kernel_state_->guest_scheduler()->TickAdpfHint(false, 0);
+    }
+  }
   if (!cvars::gpu_performance_hint || frame_hint_failed_) {
     return;
   }
@@ -821,6 +975,7 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
   if (s.last_swap_ns) {
     const uint64_t interval = now - s.last_swap_ns;
     s.interval_ns += interval;
+    s.interval_samples++;
     s.interval_max_ns = std::max(s.interval_max_ns, interval);
     s.long_intervals[0] += uint64_t(interval > 37000000);
     s.long_intervals[1] += uint64_t(interval > 50000000);
@@ -831,12 +986,14 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
     s.last_report_ns = now;
   } else if (now - s.last_report_ns >= 1000000000ull && s.frames) {
     const double f = static_cast<double>(s.frames);
+    const double iv_denom =
+        static_cast<double>(s.interval_samples ? s.interval_samples : s.frames);
     XELOGI(
         "GpuFrame: {} frames, interval avg={:.1f}ms max={:.1f}ms | per frame: "
         "exec={:.1f}ms draws={:.0f} draw={:.1f}ms swap={:.1f}ms "
         "stall={:.1f}ms | wait_reg_mem unmet={:.1f} waited={:.1f}ms | "
         "intervals >37ms={} >50ms={} >70ms={}",
-        s.frames, s.interval_ns / f / 1e6, s.interval_max_ns / 1e6,
+        s.frames, s.interval_ns / iv_denom / 1e6, s.interval_max_ns / 1e6,
         s.exec_ns / f / 1e6, s.draws / f, s.draw_ns / f / 1e6,
         s.swap_ns / f / 1e6, s.stall_ns / f / 1e6, s.wait_reg_mem_unmet / f,
         s.wait_reg_mem_ns / f / 1e6, s.long_intervals[0], s.long_intervals[1],
@@ -848,7 +1005,111 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
   }
 }
 
+void CommandProcessor::ResetFrameStatsAfterResume() {
+  frame_time_stats_ = FrameTimeStats();
+  ++frame_stats_reset_epoch_;
+  frame_hint_wait_ns_ = 0;
+  frame_hint_last_swap_ns_ = 0;
+  cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
+}
+
+void CommandProcessor::OnResume() { ResetFrameStatsAfterResume(); }
+
+void CommandProcessor::RequestMarkPauseYield(uint64_t timeout_ns) {
+  mark_pause_yield_gate_.Request(FrameStatsNow(), timeout_ns);
+}
+
+void CommandProcessor::ClearMarkPauseYield() {
+  mark_pause_yield_gate_.Clear();
+}
+
+bool CommandProcessor::ShouldYieldForMarkPauseSlow() {
+  return mark_pause_yield_gate_.ShouldYield(
+      []() noexcept { return CommandProcessor::FrameStatsNow(); });
+}
+
 namespace {
+#if defined(__ANDROID__)
+void PollPm4OptimizationProperties() {
+  char value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.xendroid.pm4_noop_reg_filter", value) > 0 &&
+      (value[0] == '0' || value[0] == '1')) {
+    const bool enabled = value[0] == '1';
+    if (cvars::vulkan_pm4_noop_reg_filter_4wide != enabled) {
+      cvars::vulkan_pm4_noop_reg_filter_4wide = enabled;
+      XELOGI(
+          "debug.xendroid.pm4_noop_reg_filter: "
+          "vulkan_pm4_noop_reg_filter_4wide = {}",
+          enabled);
+    }
+  }
+  if (__system_property_get("debug.xendroid.pm4_ib_cache", value) > 0 &&
+      (value[0] == '0' || value[0] == '1')) {
+    const bool enabled = value[0] == '1';
+    if (cvars::pm4_indirect_buffer_cache != enabled) {
+      cvars::pm4_indirect_buffer_cache = enabled;
+      XELOGI("debug.xendroid.pm4_ib_cache: pm4_indirect_buffer_cache = {}",
+             enabled);
+    }
+  }
+}
+
+void PollGpuThreadNiceProperty() {
+  char value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.xendroid.gpu_thread_nice", value) > 0 &&
+      ((value[0] == '-' && value[1] >= '0' && value[1] <= '9') ||
+       (value[0] >= '0' && value[0] <= '9'))) {
+    const int32_t nice_val = std::atoi(value);
+    if (cvars::gpu_commands_thread_nice != nice_val) {
+      cvars::gpu_commands_thread_nice = nice_val;
+      XELOGI("debug.xendroid.gpu_thread_nice: gpu_commands_thread_nice = {}",
+             nice_val);
+    }
+  }
+}
+
+void ApplyGpuCommandsThreadNice(int32_t& last_logged_nice) {
+  const int32_t desired = cvars::gpu_commands_thread_nice;
+  if (desired == 0 && last_logged_nice == 0) {
+    return;
+  }
+  if (desired < -20 || desired > 19) {
+    if (last_logged_nice != desired) {
+      last_logged_nice = desired;
+      XELOGW(
+          "GPU Commands: ignoring out-of-range gpu_commands_thread_nice={} "
+          "(valid range [-20, 19])",
+          desired);
+    }
+    return;
+  }
+  errno = 0;
+  const int current = getpriority(PRIO_PROCESS, 0);
+  if (errno == 0 && current == desired && last_logged_nice == desired) {
+    return;
+  }
+  errno = 0;
+  if (setpriority(PRIO_PROCESS, 0, desired) != 0) {
+    if (last_logged_nice != desired) {
+      last_logged_nice = desired;
+      XELOGW("GPU Commands: setpriority({}) failed: errno {} ({})", desired,
+             errno, std::strerror(errno));
+    }
+    return;
+  }
+  const int applied = getpriority(PRIO_PROCESS, 0);
+  if (last_logged_nice != desired) {
+    last_logged_nice = desired;
+    XELOGI("GPU Commands: nice set to {} (requested {})", applied, desired);
+  }
+}
+
+int32_t& GpuCommandsLastLoggedNiceState() {
+  static int32_t state = 0;
+  return state;
+}
+#endif
+
 void BinTraceCount(std::vector<std::pair<uint64_t, uint32_t>>& counts,
                    uint64_t key) {
   for (auto& entry : counts) {
@@ -863,14 +1124,45 @@ void BinTraceCount(std::vector<std::pair<uint64_t, uint32_t>>& counts,
 }
 }  // namespace
 
+void CommandProcessor::PollLateSwapProperty() {
+#if defined(__ANDROID__)
+  char late_swap_prop[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.xendroid.late_swap", late_swap_prop) > 0) {
+    bool parsed = false;
+    if (ui::vulkan::ParseStrictBoolProperty(late_swap_prop, parsed)) {
+      const int32_t next = parsed ? 1 : 0;
+      if (late_swap_prop_override_.exchange(next, std::memory_order_relaxed) !=
+          next) {
+        XELOGI("debug.xendroid.late_swap: override = {}", parsed);
+      }
+      return;
+    }
+  }
+  late_swap_prop_override_.store(-1, std::memory_order_relaxed);
+#endif
+}
+
 void CommandProcessor::BinTracePoll() {
 #if defined(__ANDROID__)
   auto& t = bin_trace_;
-  if (++t.frames_since_poll < 30) {
+  char live_bench_value[PROP_VALUE_MAX] = {};
+  const bool live_bench =
+      __system_property_get("debug.xendroid.live_bench", live_bench_value) >
+          0 &&
+      xendroid::ParseLiveBenchFlag(live_bench_value);
+  const uint32_t poll_interval = xendroid::ComputeDebugPollInterval(live_bench);
+  if (++t.frames_since_poll < poll_interval) {
     return;
   }
   t.frames_since_poll = 0;
   char value[PROP_VALUE_MAX] = {};
+  const int32_t prev_nice = cvars::gpu_commands_thread_nice;
+  PollGpuThreadNiceProperty();
+  if (cvars::gpu_commands_thread_nice != prev_nice) {
+    ApplyGpuCommandsThreadNice(GpuCommandsLastLoggedNiceState());
+  }
+  PollPm4OptimizationProperties();
+  PollLateSwapProperty();
   // Read by the spin_park_guest_functions wait helper at run time.
   if (__system_property_get("debug.xendroid.spin_park", value) > 0 &&
       value[0] >= '0' && value[0] <= '2') {
@@ -897,6 +1189,17 @@ void CommandProcessor::BinTracePoll() {
       cvars::guest_yield_sleep_us = sleep_us;
       XELOGI("debug.xendroid.yield_sleep_us: guest_yield_sleep_us = {}",
              sleep_us);
+    }
+  }
+  if (__system_property_get("debug.xendroid.delay0_backoff", value) > 0 &&
+      (value[0] == '0' || value[0] == '1')) {
+    const bool enabled = value[0] == '1';
+    if (__atomic_load_n(&cvars::kernel_delay0_backoff, __ATOMIC_RELAXED) !=
+        enabled) {
+      __atomic_store_n(&cvars::kernel_delay0_backoff, enabled,
+                       __ATOMIC_RELAXED);
+      XELOGI("debug.xendroid.delay0_backoff: kernel_delay0_backoff = {}",
+             enabled);
     }
   }
   // debug.xendroid.wrm_log N: log the next N PM4_WAIT_REG_MEM waits that were
@@ -1029,53 +1332,6 @@ void CommandProcessor::ClearTilingBandDraws() {
   tiling_band_draw_other_keys_.Clear();
 }
 
-void CommandProcessor::TilingBandDrawSet::Clear() {
-  count = 0;
-  // Keys of older epochs read as empty; epoch 0 is the zero fill.
-  if (++epoch == 0) {
-    std::fill(epochs.begin(), epochs.end(), uint32_t(0));
-    epoch = 1;
-  }
-}
-
-bool CommandProcessor::TilingBandDrawSet::Insert(uint64_t key) {
-  if (!epoch) {
-    epoch = 1;
-  }
-  if ((size_t(count) + 1) * 2 > keys.size()) {
-    // Grow at half load, keeping the current epoch's keys.
-    std::vector<uint64_t> old_keys;
-    std::vector<uint32_t> old_epochs;
-    old_keys.swap(keys);
-    old_epochs.swap(epochs);
-    const size_t size = std::max(size_t(8192), old_keys.size() * 2);
-    keys.assign(size, uint64_t(0));
-    epochs.assign(size, uint32_t(0));
-    count = 0;
-    for (size_t i = 0; i < old_keys.size(); ++i) {
-      if (old_epochs[i] == epoch) {
-        Insert(old_keys[i]);
-      }
-    }
-  }
-  const size_t mask = keys.size() - 1;
-  // The top bits of a multiplicative hash (the address keys are dword
-  // addresses, so the low bits of the product carry little).
-  size_t index = size_t((key * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & mask;
-  for (;;) {
-    if (epochs[index] != epoch) {
-      keys[index] = key;
-      epochs[index] = epoch;
-      ++count;
-      return true;
-    }
-    if (keys[index] == key) {
-      return false;
-    }
-    index = (index + 1) & mask;
-  }
-}
-
 bool CommandProcessor::PrepareTilingBandDraw() {
   tiling_band_draw_from_later_band_ = false;
   if (tiling_band_ < 0 || !tiling_band_merge_ok_ ||
@@ -1098,27 +1354,34 @@ bool CommandProcessor::PrepareTilingBandDraw() {
           (UINT64_C(1) << 63);
     }
   }
-  const bool new_draw =
-      tiling_band_draws_.Insert(call_sites ? call_key : uint64_t(address));
+  const uint32_t band = uint32_t(tiling_band_);
+  const TilingBandDrawSet::InsertResult result = tiling_band_draws_.Insert(
+      call_sites ? call_key : uint64_t(address), band);
   if (log) {
     ++tiling_band_stat_draws_;
-    const bool new_other = tiling_band_draw_other_keys_.Insert(
-        call_sites ? uint64_t(address) : call_key);
-    const bool new_by_calls = call_sites ? new_draw : new_other;
-    const bool new_by_address = call_sites ? new_other : new_draw;
-    if (new_by_calls && !new_by_address && tiling_band_ > 0) {
+    const TilingBandDrawSet::InsertResult other =
+        tiling_band_draw_other_keys_.Insert(
+            call_sites ? uint64_t(address) : call_key, band);
+    const bool drawn_by_calls =
+        (call_sites ? result : other) !=
+        TilingBandDrawSet::InsertResult::kEarlierBand;
+    const bool drawn_by_address =
+        (call_sites ? other : result) !=
+        TilingBandDrawSet::InsertResult::kEarlierBand;
+    if (drawn_by_calls && !drawn_by_address && band > 0) {
       ++tiling_band_stat_rescued_;
     }
   }
-  if (!new_draw) {
-    // Executed again within the first band (a buffer it replays itself) -
-    // drawn, otherwise drawn in an earlier band.
-    if (tiling_band_ != 0 && log) {
+  if (result == TilingBandDrawSet::InsertResult::kEarlierBand) {
+    // Already drawn in an earlier band.
+    if (log) {
       ++tiling_band_stat_skipped_;
     }
-    return tiling_band_ == 0;
+    return false;
   }
-  tiling_band_draw_from_later_band_ = tiling_band_ > 0;
+  // Executed for the first time (kNew) or replayed within its own band
+  // (kSameBand) - draw in both cases.
+  tiling_band_draw_from_later_band_ = band > 0;
   return true;
 }
 
@@ -1464,18 +1727,47 @@ void CommandProcessor::ThrottlePresentation() {
   const uint64_t target_duration_ticks = static_cast<uint64_t>(
       target_duration_ms * static_cast<double>(tick_freq) / 1000.0);
 
-  // Spin until target duration has elapsed
+  // Spin until target duration has elapsed.
+  // Avoid per-frame ConfigVars map lookup, std::string allocation, and
+  // __system_property_get syscall: read the cvar directly (or via one-time
+  // cached pointer on non-Android) and apply the cached debug property override
+  // polled at startup and every 30 frames in BinTracePoll().
+  bool late_swap_enabled = false;
+#if defined(__ANDROID__)
+  late_swap_enabled = cvars::vulkan_late_swap_present;
+  const int32_t prop_override =
+      late_swap_prop_override_.load(std::memory_order_relaxed);
+  if (prop_override >= 0) {
+    late_swap_enabled = prop_override != 0;
+  }
+#else
+  if (!late_swap_cvar_resolved_) {
+    late_swap_cvar_resolved_ = true;
+    if (cvar::ConfigVars) {
+      auto it = cvar::ConfigVars->find("vulkan_late_swap_present");
+      if (it != cvar::ConfigVars->end() && it->second) {
+        if (auto* bool_var = dynamic_cast<cvar::CommandVar<bool>*>(it->second)) {
+          late_swap_cvar_ptr_ = bool_var->current_value();
+        }
+      }
+    }
+  }
+  if (late_swap_cvar_ptr_) {
+    late_swap_enabled = *late_swap_cvar_ptr_;
+  }
+#endif
+  // Explicit ZeroFG safety bypass: never alter frame pacing when ZeroFG owns
+  // the main surface.
+  const bool zerofg_active = xe::IsZeroFGMainSurfaceActive();
+
   while (true) {
     const uint64_t current_time = Clock::QueryGuestTickCount();
     const uint64_t time_delta = current_time - last_swap_time_;
 
     if (time_delta >= target_duration_ticks) {
-      // If we've fallen behind by more than 2 frames, reset to catch up
-      if (time_delta > target_duration_ticks * 2) {
-        last_swap_time_ = current_time;
-      } else {
-        last_swap_time_ += target_duration_ticks;
-      }
+      last_swap_time_ = ui::vulkan::ComputeNextThrottleAnchorTicks(
+          last_swap_time_, current_time, target_duration_ticks, zerofg_active,
+          late_swap_enabled);
       return;
     }
 
@@ -1504,7 +1796,26 @@ void CommandProcessor::WorkerThreadMain() {
   }
   worker_ready_event_->Set();
 
+#if defined(__ANDROID__)
+  int32_t& last_logged_nice = GpuCommandsLastLoggedNiceState();
+  last_logged_nice = 0;
+  PollGpuThreadNiceProperty();
+  PollPm4OptimizationProperties();
+  PollLateSwapProperty();
+  ApplyGpuCommandsThreadNice(last_logged_nice);
+  auto nice_reapply_last = std::chrono::steady_clock::now();
+#endif
+
   while (worker_running_) {
+#if defined(__ANDROID__)
+    if (cvars::gpu_commands_thread_nice != 0) {
+      const auto nice_now = std::chrono::steady_clock::now();
+      if (nice_now - nice_reapply_last >= std::chrono::seconds(1)) {
+        nice_reapply_last = nice_now;
+        ApplyGpuCommandsThreadNice(last_logged_nice);
+      }
+    }
+#endif
     while (has_pending_fns_.load(std::memory_order_acquire)) {
       std::function<void()> fn;
       {
@@ -1520,6 +1831,11 @@ void CommandProcessor::WorkerThreadMain() {
         }
       }
       fn();
+    }
+
+    if (XE_UNLIKELY(ShouldYieldForMarkPause())) {
+      xe::threading::NanoSleep(1'000'000);
+      continue;
     }
 
     uint32_t write_ptr_index = write_ptr_index_.load();
@@ -1573,9 +1889,10 @@ void CommandProcessor::WorkerThreadMain() {
 
     // Execute. Note that we handle wraparound transparently.
     const uint64_t fs_exec_begin = FrameStatsBegin();
+    const uint64_t fs_exec_epoch = frame_stats_reset_epoch_;
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
     PerformCompletedHeldSignals();
-    if (fs_exec_begin) {
+    if (fs_exec_begin && frame_stats_reset_epoch_ == fs_exec_epoch) {
       frame_time_stats_.exec_ns += FrameStatsNow() - fs_exec_begin;
     }
 
@@ -1602,28 +1919,26 @@ void CommandProcessor::Pause() {
     return;
   }
 
-  // Bounded wait (aenu1/ax360e 55fb40b): a worker stuck mid-packet (a
-  // WAIT_REG_MEM on a guest write, a guest callback) must not hang the caller,
-  // the Android main thread. The fence is shared so a late worker signals a
-  // live object, and the worker parks until the Resume() that pairs with this
-  // Pause() - counted, so it does not park at all if that Resume() came first,
-  // and a Set() left by such a Resume() only wakes the next park spuriously.
   auto fence = std::make_shared<threading::Fence>();
   const uint32_t resume_count = resume_count_.load(std::memory_order_acquire);
   CallInThread([this, fence, resume_count]() {
+    AwaitHeldSignalsAndMemexport();
+    // Allow backends (e.g. Vulkan async Submit Worker) to drain all queued
+    // submissions BEFORE signalling Pause() completion and parking on
+    // pause_resume_event_, eliminating concurrent vkQueueSubmit / replay races
+    // during onPause, surface recreation, or savestate Save/Load.
+    OnPause();
+    ClearMarkPauseYield();
     fence->Signal();
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.
     while (resume_count_.load(std::memory_order_acquire) == resume_count) {
       threading::Wait(pause_resume_event_.get(), false);
     }
+    OnResume();
   });
 
-  if (!fence->WaitFor(std::chrono::milliseconds(1000))) {
-    XELOGW(
-        "CommandProcessor: the worker did not reach the pause in 1 s; it "
-        "parks when it gets there, unless resumed first");
-  }
+  fence->Wait();
 }
 
 void CommandProcessor::Resume() {
@@ -1635,6 +1950,12 @@ void CommandProcessor::Resume() {
   pause_resume_event_->Set();
 }
 
+void CommandProcessor::RebindHostThreadHandle() {
+  if (kernel_state_ && worker_thread_) {
+    kernel_state_->RebindHostThreadHandle(worker_thread_.get());
+  }
+}
+
 bool CommandProcessor::Save(ByteStream* stream) {
   assert_true(paused_);
 
@@ -1644,12 +1965,34 @@ bool CommandProcessor::Save(ByteStream* stream) {
   stream->Write<uint32_t>(read_ptr_update_freq_);
   stream->Write<uint32_t>(read_ptr_writeback_ptr_);
   stream->Write<uint32_t>(write_ptr_index_.load());
+  stream->Write<uint32_t>(counter_);
+  stream->Write<uint64_t>(guest_sync_count_);
+  stream->Write<uint64_t>(bin_select_);
+  stream->Write<uint64_t>(bin_mask_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(me_bin_.size()));
+  if (!me_bin_.empty()) {
+    stream->Write(me_bin_.data(), me_bin_.size() * sizeof(uint32_t));
+  }
+  stream->Write(register_file_->values,
+                RegisterFile::kRegisterCount * sizeof(uint32_t));
+  stream->Write(gamma_ramp_256_entry_table_,
+                sizeof(gamma_ramp_256_entry_table_));
+  stream->Write(gamma_ramp_pwl_rgb_, sizeof(gamma_ramp_pwl_rgb_));
+  stream->Write<uint32_t>(gamma_ramp_rw_component_);
 
   return true;
 }
 
 bool CommandProcessor::Restore(ByteStream* stream) {
   assert_true(paused_);
+  if (!stream || stream->offset() > stream->data_length()) {
+    return false;
+  }
+  constexpr size_t kFixedHeaderBytes =
+      8 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
+  if (stream->data_length() - stream->offset() < kFixedHeaderBytes) {
+    return false;
+  }
 
   primary_buffer_ptr_ = stream->Read<uint32_t>();
   primary_buffer_size_ = stream->Read<uint32_t>();
@@ -1657,6 +2000,50 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   read_ptr_update_freq_ = stream->Read<uint32_t>();
   read_ptr_writeback_ptr_ = stream->Read<uint32_t>();
   write_ptr_index_.store(stream->Read<uint32_t>());
+  counter_ = stream->Read<uint32_t>();
+  guest_sync_count_ = stream->Read<uint64_t>();
+  bin_select_ = stream->Read<uint64_t>();
+  bin_mask_ = stream->Read<uint64_t>();
+  const uint32_t me_bin_count = stream->Read<uint32_t>();
+  const size_t remaining_after_count =
+      stream->offset() <= stream->data_length()
+          ? stream->data_length() - stream->offset()
+          : 0;
+  constexpr size_t kFixedTailBytes =
+      RegisterFile::kRegisterCount * sizeof(uint32_t) +
+      sizeof(gamma_ramp_256_entry_table_) + sizeof(gamma_ramp_pwl_rgb_) +
+      sizeof(uint32_t);
+  if (remaining_after_count < kFixedTailBytes ||
+      me_bin_count >
+          (remaining_after_count - kFixedTailBytes) / sizeof(uint32_t)) {
+    return false;
+  }
+  me_bin_.resize(me_bin_count);
+  if (me_bin_count > 0) {
+    stream->Read(me_bin_.data(), me_bin_count * sizeof(uint32_t));
+  }
+  std::vector<uint32_t> regs(RegisterFile::kRegisterCount);
+  stream->Read(regs.data(), RegisterFile::kRegisterCount * sizeof(uint32_t));
+  RestoreRegisters(0, regs.data(), RegisterFile::kRegisterCount, false);
+
+  reg::DC_LUT_30_COLOR lut256[256];
+  reg::DC_LUT_PWL_DATA lut_pwl[128][3];
+  stream->Read(lut256, sizeof(lut256));
+  stream->Read(lut_pwl, sizeof(lut_pwl));
+  const uint32_t rw_comp = stream->Read<uint32_t>();
+  RestoreGammaRamp(lut256, &lut_pwl[0][0], rw_comp);
+
+  active_vertex_shader_ = nullptr;
+  active_pixel_shader_ = nullptr;
+  active_vertex_shader_ucode_address_ = 0;
+  held_guest_signals_.clear();
+  ResetZPDState();
+  ResetVIZState();
+  ClearTilingBandDraws();
+  ib_call_depth_ = 0;
+  recent_packets_read_ = 0;
+  InvalidatePm4IbCache();
+  ResetFrameStatsAfterResume();
 
   return true;
 }
@@ -1668,6 +2055,7 @@ bool CommandProcessor::SetupContext() {
 }
 
 void CommandProcessor::ShutdownContext() {
+  ShutdownPm4IbCache();
   ResetVIZState();
   ResetZPDState();
 }
@@ -2065,6 +2453,81 @@ void CommandProcessor::WriteRegistersFromMem(uint32_t start_index,
   for (uint32_t i = 0; i < num_registers; ++i) {
     uint32_t data = xe::load_and_swap<uint32_t>(base + i);
     this->WriteRegister(start_index + i, data);
+  }
+}
+
+void CommandProcessor::WriteRegistersHostEndian(uint32_t start_index,
+                                                const uint32_t* host_values,
+                                                uint32_t num_registers) {
+  if (!num_registers) {
+    return;
+  }
+  if (start_index >= RegisterFile::kRegisterCount ||
+      num_registers > RegisterFile::kRegisterCount - start_index) {
+    XELOGW(
+        "CommandProcessor::WriteRegistersHostEndian out-of-bounds range "
+        "[{:04X}, {:04X}) clamped",
+        start_index, start_index + num_registers);
+    if (start_index >= RegisterFile::kRegisterCount) {
+      return;
+    }
+    num_registers = uint32_t(RegisterFile::kRegisterCount) - start_index;
+  }
+  if (cvars::vulkan_pm4_noop_reg_filter_4wide) {
+    pm4_noop::DispatchChangedRegisters4WideHostEndian(
+        register_file_->values, start_index, host_values, num_registers,
+        [this](uint32_t reg_index, uint32_t value) {
+          this->WriteRegister(reg_index, value);
+        });
+    return;
+  }
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    this->WriteRegister(start_index + i, host_values[i]);
+  }
+}
+
+std::pair<uint32_t, uint32_t> CommandProcessor::Pm4IbWatchInvalidationThunk(
+    void* context_ptr, uint32_t physical_address_start, uint32_t length,
+    bool exact_range) {
+  auto* self = static_cast<CommandProcessor*>(context_ptr);
+  return self->pm4_ib_cache_.OnMemoryInvalidatedForUnwatch(
+      physical_address_start, length, exact_range);
+}
+
+void CommandProcessor::EnsurePm4IbWatchRegistered() {
+  if (!pm4_ib_watch_callback_handle_ && memory_) {
+    pm4_ib_watch_callback_handle_ =
+        memory_->RegisterPhysicalMemoryInvalidationCallback(
+            Pm4IbWatchInvalidationThunk, this);
+  }
+}
+
+void CommandProcessor::ShutdownPm4IbCache() {
+  if (pm4_ib_watch_callback_handle_) {
+    if (memory_) {
+      memory_->UnregisterPhysicalMemoryInvalidationCallback(
+          pm4_ib_watch_callback_handle_);
+    }
+    pm4_ib_watch_callback_handle_ = nullptr;
+  }
+  pm4_ib_cache_.InvalidateAll();
+  pm4_ib_cache_was_enabled_ = false;
+}
+
+void CommandProcessor::InvalidatePm4IbCache() {
+  pm4_ib_cache_.InvalidateAll();
+  pm4_ib_cache_was_enabled_ = false;
+}
+
+void CommandProcessor::OnPm4IbMemoryInvalidated(uint32_t physical_address,
+                                                uint32_t length) {
+  pm4_ib_cache_.OnMemoryInvalidated(physical_address, length);
+}
+
+void CommandProcessor::OnPm4IbCacheEndFrame() {
+  pm4_ib_cache_.AdvanceFrame();
+  if (!cvars::pm4_indirect_buffer_cache && pm4_ib_cache_was_enabled_) {
+    InvalidatePm4IbCache();
   }
 }
 

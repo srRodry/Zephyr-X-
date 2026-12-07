@@ -309,12 +309,13 @@ inline void EmitPhysicalRemapW0(A64Emitter& e) {
 
 // Compute a guest memory address, returning the XReg for [x21, xN] addressing.
 // For constants, loads the address into x0 (scratch).
-inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest) {
+inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
+                                 bool skip_physical_skew = false) {
   using namespace Xbyak_aarch64;
   if (guest.is_constant) {
     uint32_t address = static_cast<uint32_t>(guest.constant());
     if (address >= 0xE0000000 &&
-        xe::memory::allocation_granularity() > 0x1000) {
+        xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew) {
       address += 0x1000;
     }
     e.mov(e.x0, static_cast<uint64_t>(address));
@@ -333,7 +334,7 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest) {
     } else {
       e.mov(e.w0, WReg(src.getIdx()));
     }
-    if (xe::memory::allocation_granularity() > 0x1000) {
+    if (xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew) {
       EmitPhysicalRemapW0(e);
     }
     return e.x0;
@@ -350,13 +351,14 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest) {
 // the folded form, so a caller wanting the address afterwards (tracing) must
 // call ComputeMemoryAddress itself.
 inline Xbyak_aarch64::AdrExt GuestMemOperand(A64Emitter& e,
-                                             const I64Op& guest) {
+                                             const I64Op& guest,
+                           bool skip_physical_skew = false) {
   using namespace Xbyak_aarch64;
-  if (!guest.is_constant && xe::memory::allocation_granularity() <= 0x1000 &&
+  if (!guest.is_constant && (xe::memory::allocation_granularity() <= 0x1000 || skip_physical_skew) &&
       !e.HasFusedAddressMask(guest.reg().getIdx())) {
     return ptr(e.GetMembaseReg(), WReg(guest.reg().getIdx()), UXTW);
   }
-  const XReg addr = ComputeMemoryAddress(e, guest);
+  const XReg addr = ComputeMemoryAddress(e, guest, skip_physical_skew);
   return ptr(e.GetMembaseReg(), WReg(addr.getIdx()), UXTW);
 }
 
@@ -425,9 +427,11 @@ inline void EmitGuestOffsetAdd(A64Emitter& e, const WReg& base,
 // missed the shift for a base below 0xE0000000 whose access lands at or
 // above it, and applied it to one landing below.
 inline XReg ComputeMemoryAddressOffset(A64Emitter& e, const I64Op& guest,
-                                       const I64Op& offset) {
+                                       const I64Op& offset,
+                                       bool skip_physical_skew = false) {
   using namespace Xbyak_aarch64;
-  const bool remap = xe::memory::allocation_granularity() > 0x1000;
+  const bool remap = xe::memory::allocation_granularity() > 0x1000 &&
+                     !skip_physical_skew;
   if (!offset.is_constant) {
     // Register offset (no current PPC producer, but reachable through HIR):
     // one W-register add wraps the guest arithmetic at 32 bits.
@@ -678,12 +682,37 @@ inline void FixupVmxNan_V128_Fma(A64Emitter& e) {
 // VMX float32x4 binary operations with full PPC semantics.
 enum class VmxFpBinOp { Add, Sub, Mul, Div };
 
+// Whether nothing that reads the value can tell one NaN from another: they all
+// convert to 0 and compare false. Anything else, an assign included, might.
+inline bool IsVmxNanUnobserved(const hir::Value* value) {
+  if (!value) {
+    return false;
+  }
+  for (const hir::Value::Use* use = value->use_head; use; use = use->next) {
+    switch (use->instr->GetOpcodeNum()) {
+      case hir::OPCODE_VECTOR_CONVERT_F2I:
+        break;
+      case hir::OPCODE_VECTOR_COMPARE_EQ:
+      case hir::OPCODE_VECTOR_COMPARE_SGT:
+      case hir::OPCODE_VECTOR_COMPARE_SGE:
+        if (use->instr->flags != hir::FLOAT32_TYPE) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 // Execute a VMX float32x4 binary operation with denormal flushing and PPC NaN
-// propagation.  Result goes into dest_idx.
+// propagation, unless nan_unobserved.  Result goes into dest_idx.
 // Clobbers v0-v3, w0, w16, w17.
 template <typename T1, typename T2>
 inline void EmitVmxFpBinOp_V128(A64Emitter& e, int dest_idx, const T1& src1,
-                                const T2& src2, VmxFpBinOp op) {
+                                const T2& src2, VmxFpBinOp op,
+                                bool nan_unobserved = false) {
   EmitWithVmxFpcr(e, [&] {
     // Flush input denormals → v0=s1, v1=s2.
     int s1, s2;
@@ -705,10 +734,10 @@ inline void EmitVmxFpBinOp_V128(A64Emitter& e, int dest_idx, const T1& src1,
         break;
     }
 
-    // PPC NaN propagation fixup (fast-path skip when no NaN).
+    // PPC NaN propagation fixup (fast-path skip when no NaN or unobserved).
     // When disabled, NEON's IEEE default NaN propagation is kept as-is,
     // matching the x64 backend (which emits no fixup on these ops).
-    if (cvars::a64_vmx_nan_fixup) {
+    if (cvars::a64_vmx_nan_fixup && !nan_unobserved) {
       FixupVmxNan_V128(e);
     }
 

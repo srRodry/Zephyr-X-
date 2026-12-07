@@ -31,8 +31,8 @@ import kotlin.math.sin
 
 /** The project's name, in one place (the name is still being chosen). */
 object Brand {
-    const val NAME = "Xenolith"
-    const val WORDMARK = "XENOLITH"
+    const val NAME = "Zephyr X+"
+    const val WORDMARK = "ZEPHYR X+"
 
     @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
     val display = FontFamily(

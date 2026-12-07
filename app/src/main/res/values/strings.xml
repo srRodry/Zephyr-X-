@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="menu_t_zerofg">ZeroFG</string>
-    <string name="menu_zerofg_reallyzero">ReallyZero</string>
-    <string name="menu_zerofg_zero">Zero</string>
+    <string name="menu_zerofg_reallyzero">On</string>
+    <string name="menu_zerofg_zero">On</string>
     <string name="menu_zerofg_active">ZeroFG output active · requested %1$s</string>
     <string name="menu_zerofg_requested">ZeroFG %1$s · requested</string>
     <string name="hud_zerofg_requested">requested %1$s</string>
     <string name="hud_zerofg_output_active">output active</string>
     <string name="hud_zerofg_waiting">waiting for output</string>
     <string name="hud_zerofg_output_rate">%1$s output/s</string>
-    <string name="app_name">Xenolith</string>
+    <string name="app_name">Zephyr X+</string>
 
     <!-- U02: in-game menu (pt-BR in values-pt-rBR). Keep the same names and placeholders. -->
     <string name="menu_open">Open menu</string>
@@ -560,6 +560,7 @@
     <string name="ct_rumble_default">default (in-game menu)</string>
     <string name="ct_vibrate">Vibrate 0.3 s</string>
     <string name="ct_no_motor">No vibration motor reported by Android</string>
+    <string name="ct_system_motor_fallback">No motor on this controller; using the device\'s vibration motor for Player 1.</string>
     <string name="rumble_off">Off</string>
     <string name="rumble_low">Low</string>
     <string name="rumble_medium">Medium</string>

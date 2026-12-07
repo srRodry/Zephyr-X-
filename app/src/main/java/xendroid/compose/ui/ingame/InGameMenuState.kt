@@ -35,11 +35,14 @@ enum class InGameAction(val kind: RowKind) {
     /** Stretch the picture to the whole screen from the next start (the core's fullscreen stretch). */
     STRETCH(RowKind.TOGGLE),
     EXTERNAL_DISPLAY(RowKind.BUTTON),
+    SECONDARY_DASHBOARD(RowKind.TOGGLE),
     /** 15h: a margin around the picture on a TV that cuts the edges (overscan). */
     TV_MARGIN(RowKind.CYCLE),
     /** U01: the driver the game runs on, against the one selected (read-only). */
     DRIVER_INFO(RowKind.INFO),
     ZEROFG(RowKind.CHOICE),
+    /** MFG (internal test branch): the ZeroFG multiplier ceiling, x2 / x3 / x4, under the mode. */
+    ZEROFG_MULTIPLIER(RowKind.CYCLE),
     WINFG(RowKind.TOGGLE), WINFG_PRESET(RowKind.CYCLE), LSFG(RowKind.TOGGLE),
     LSFG_MULTIPLIER(RowKind.CYCLE),
     /** 15d: LSFG by an output target (60/90/120/the display) instead of a multiplier by hand. */
@@ -89,6 +92,8 @@ enum class InGameAction(val kind: RowKind) {
     GYRO_SENSITIVITY(RowKind.CYCLE), GYRO_CALIBRATE(RowKind.BUTTON),
 
     // Session
+    /** XSAV v3 per-game save states overlay (6 slots with thumbnails and undo). */
+    SAVE_STATES(RowKind.BUTTON),
     VOLUME(RowKind.SLIDER), MUTE(RowKind.TOGGLE),
     /** Round 2: whether opening the menu pauses the game (every game). */
     PAUSE_ON_OPEN(RowKind.TOGGLE),
@@ -119,8 +124,8 @@ val inGamePageGroups: Map<InGamePage, List<MenuGroup>> = mapOf(
     InGamePage.GRAPHICS to listOf(
         MenuGroup(R.string.menu_group_picture, listOf(InGameAction.DISPLAY_MODE, InGameAction.SCALING_EFFECT,
             InGameAction.ANTIALIASING, InGameAction.SHARPNESS, InGameAction.DITHER, InGameAction.COLOR_FILTER, InGameAction.STRETCH)),
-        MenuGroup(R.string.menu_group_tv, listOf(InGameAction.EXTERNAL_DISPLAY, InGameAction.TV_MARGIN)),
-        MenuGroup(R.string.menu_group_frame_generation, listOf(InGameAction.ZEROFG, InGameAction.WINFG, InGameAction.WINFG_PRESET, InGameAction.LSFG,
+        MenuGroup(R.string.menu_group_tv, listOf(InGameAction.EXTERNAL_DISPLAY, InGameAction.SECONDARY_DASHBOARD, InGameAction.TV_MARGIN)),
+        MenuGroup(R.string.menu_group_frame_generation, listOf(InGameAction.ZEROFG, InGameAction.ZEROFG_MULTIPLIER, InGameAction.WINFG, InGameAction.WINFG_PRESET, InGameAction.LSFG,
             InGameAction.LSFG_MULTIPLIER, InGameAction.LSFG_TARGET, InGameAction.IMPORT_LSFG_DLL, InGameAction.CLEAR_LSFG_CACHE)),
         MenuGroup(R.string.menu_group_driver, listOf(InGameAction.DRIVER_INFO)),
     ),
@@ -145,6 +150,7 @@ val inGamePageGroups: Map<InGamePage, List<MenuGroup>> = mapOf(
             InGameAction.GYRO_CALIBRATE)),
     ),
     InGamePage.SESSION to listOf(
+        MenuGroup(R.string.menu_group_save_states, listOf(InGameAction.SAVE_STATES)),
         MenuGroup(R.string.menu_group_sound, listOf(InGameAction.VOLUME, InGameAction.MUTE)),
         MenuGroup(R.string.menu_group_session, listOf(InGameAction.SCREENSHOT, InGameAction.RESUME, InGameAction.QUIT,
             InGameAction.CAPTURE_FRAME, InGameAction.MARK_SCENE, InGameAction.SHARE_LOGS)),
