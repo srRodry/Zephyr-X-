@@ -1,1 +1,1 @@
-This one-shot branch transfers the reviewed Zephyr X+ candidate as a Git bundle; it updates only `research/xplus-050-integration` and neither edits `main` nor publishes a release. The exact bundle checksum, merge ancestry and target tree are verified in Actions.
+Verified Git bundle for the Zephyr X+ research integration. The importer pushes only the source snapshot, with the base workflows retained. It does not edit main or publish a release.

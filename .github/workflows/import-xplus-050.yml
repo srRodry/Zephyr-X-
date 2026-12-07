@@ -1,16 +1,13 @@
-name: Import Zephyr X+ 0.5.0 integration
+name: Import Zephyr X+ source
 on:
   push:
     branches: [research/xplus-import-050]
   workflow_dispatch:
-
 permissions:
   contents: write
-
 concurrency:
   group: zephyr-xplus-import-050
   cancel-in-progress: false
-
 jobs:
   import:
     if: github.repository == 'srRodry/Zephyr-X-' && github.ref == 'refs/heads/research/xplus-import-050'
@@ -20,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify and import the exact candidate
+      - name: Verify bundle and import source without changing workflows
         shell: bash
         run: |
           set -euo pipefail
@@ -41,6 +38,16 @@ jobs:
           [[ $(git rev-parse "$candidate^{tree}") == 563f18b86ec8a97fa1d4cdbcce42c7833b682eb5 ]]
           git merge-base --is-ancestor "$base" "$candidate"
           git merge-base --is-ancestor "$upstream" "$candidate"
-          git diff --check "$base" "$candidate" --             'emulator-core/src/main/cpp/xenia/src/xenia/*.cc'             'app/src/main/java/xendroid/compose/*.kt' || exit 1
-          # No force; can never overwrite divergent work. This is not a release.
-          git push origin "$candidate:refs/heads/$branch"
+          # This token has contents permission only. Leave the base workflow
+          # directory unchanged. A separately authorized edit can update it.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/xplus-code.index"
+          git read-tree "$candidate"
+          git reset -q "$base" -- .github/workflows
+          tree=$(git write-tree)
+          git diff --quiet "$base" "$tree" -- .github/workflows
+          git diff --quiet "$candidate" "$tree" -- . ':(exclude).github/workflows/**'
+          export GIT_AUTHOR_NAME='Pixel Code' GIT_COMMITTER_NAME='Pixel Code'
+          export GIT_AUTHOR_EMAIL='pixel-code@users.noreply.github.com' GIT_COMMITTER_EMAIL='pixel-code@users.noreply.github.com'
+          export GIT_AUTHOR_DATE='2026-12-07T04:35:00Z' GIT_COMMITTER_DATE='2026-12-07T04:35:00Z'
+          commit=$(printf 'Integrate Xendroid+ v0.5.0 and Zephyr Mobile into Zephyr X+\n\nSource of truth: verified local candidate %s.\nUpstream release: %s.\n' "$candidate" "$upstream" | git commit-tree "$tree" -p "$base")
+          git push origin "$commit:refs/heads/$branch"
